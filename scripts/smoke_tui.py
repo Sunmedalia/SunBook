@@ -584,68 +584,6 @@ def main():
                                             capture_output=True, text=True).stdout.strip() == original_branch,
                      "switch back to original branch")
 
-            example = Path(__file__).resolve().parent.parent / "examples" / "text-tools"
-            example_version = json.loads((example / "plugin.json").read_text())["version"]
-            run_command("Plugins: Install Local Plugin")
-            wait_for(lambda: has_text(b"Install Plugin Folder"), "plugin folder prompt")
-            paste(str(example))
-            os.write(master, b"\r")
-            wait_for(lambda: has_text(b"Text Tools") and has_text(b"disabled"), "installed plugin is disabled")
-            os.write(master, b"\r")
-            wait_for(lambda: has_text(b"Enable plugin"), "plugin actions")
-            os.write(master, b"\r")
-            wait_for(lambda: has_text(b"document.edit"), "plugin permission review")
-            os.write(master, b"\r")
-            wait_for(lambda: has_text(("ready · " + example_version).encode()), "plugin starts after review")
-            run_command("Text Tools: Count Words")
-            wait_for(lambda: has_text(b"Document summary") and has_text(b"Words:"), "plugin command output")
-            clear_output()
-            os.write(master, b"\x1b")
-            wait_for(lambda: screen.generation > screen_generation_at_clear and "Document summary" not in screen.text,
-                     "plugin output closes before reopening commands")
-            run_command("Plugins: Manage Installed Plugins")
-            wait_for(lambda: has_text(b"PLUGINS"), "plugin health sidebar")
-            os.write(master, b"\r")
-            wait_for(lambda: has_text(b"Disable plugin"), "enabled plugin actions")
-            os.write(master, b"\r")
-            wait_for(lambda: has_text(("disabled · " + example_version).encode()), "disable plugin stops its process")
-
-            os.write(master, b"\r")
-            wait_for(lambda: has_text(b"Remove plugin"), "disabled plugin removal action")
-            os.write(master, b"\x1b[B\x1b[B\r")
-            wait_for(lambda: has_text(b"Remove local plugin files"), "plugin removal confirmation")
-            os.write(master, b"\r")
-            wait_for(lambda: not (Path(workspace) / "plugins" / "text-tools").exists(),
-                     "plugin removal deletes only installed copy")
-
-            # A consistently failing plugin is quarantined while editing remains usable.
-            broken = Path(workspace) / "broken-demo"
-            broken.mkdir()
-            (broken / "plugin.json").write_text(json.dumps({
-                "id": "broken-demo", "name": "Broken Demo", "version": "1.0.0", "apiVersion": 1,
-                "command": ["python3", "-c", "raise SystemExit(7)"], "permissions": [],
-                "commands": [{"id": "run", "title": "Broken Command"}]}))
-            run_command("Plugins: Install Local Plugin")
-            wait_for(lambda: has_text(b"Install Plugin Folder"), "broken plugin install input")
-            paste(str(broken))
-            os.write(master, b"\r")
-            wait_for(lambda: has_text(b"Broken Demo") and has_text(b"disabled"), "broken plugin installed safely")
-            os.write(master, b"\r")
-            wait_for(lambda: has_text(b"Enable plugin"), "broken plugin actions")
-            os.write(master, b"\r")
-            wait_for(lambda: has_text(b"Enable trusted local plugin"), "broken plugin permission review")
-            os.write(master, b"\r")
-            wait_for(lambda: has_text(b"quarantined"), "crash loop is quarantined", timeout=15)
-            run_command("File: New Untitled File")
-            paste("editor survives plugin failure")
-            os.write(master, b"\x13")
-            wait_for(lambda: has_text(b"Save As"), "saving works after plugin quarantine")
-            recovery = Path(workspace) / "after-plugin-failure.txt"
-            paste(str(recovery))
-            os.write(master, b"\r")
-            wait_for(lambda: recovery.exists() and recovery.read_text() == "editor survives plugin failure",
-                     "core editing is available after plugin failure")
-
             # Resize the host terminal while the split editor is active.
             fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 100, 0, 0))
             clear_output()
@@ -668,7 +606,7 @@ def main():
                 raise AssertionError(f"editor exited {proc.returncode}")
             if path.read_text(encoding="utf-8") != expected:
                 raise AssertionError("mouse or resize changed the document")
-            print("PTY smoke passed: Unicode save, terminal +/session switching/Hide/Kill, persistent Explorer/Search/Git sidebars, single-click read-only preview, re-click to edit, collapsible Git groups, multiline commit composer, commit/log auto-reveal, staging, Git log file tree and historic comparison, Open browser, Quick Open, Help, themes/Auto color detection/terminal defaults, Settings/Classic/Expressive icon persistence, branch creation/switching, plugin install/permission review/commands/disable/remove/quarantine recovery, content scrollbar, toolbar, dock switching, tab drag, Split, mouse, resize, exit")
+            print("PTY smoke passed: Unicode save, terminal +/session switching/Hide/Kill, persistent Explorer/Search/Git sidebars, single-click read-only preview, re-click to edit, collapsible Git groups, multiline commit composer, commit/log auto-reveal, staging, Git log file tree and historic comparison, Open browser, Quick Open, Help, themes/Auto color detection/terminal defaults, Settings/Classic/Expressive icon persistence, branch creation/switching, content scrollbar, toolbar, dock switching, tab drag, Split, mouse, resize, exit")
         finally:
             # Closing the PTY master first also releases a macOS child that is
             # exiting while its tty output is blocked after a failed assertion.

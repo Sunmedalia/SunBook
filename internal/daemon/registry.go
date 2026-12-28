@@ -38,7 +38,6 @@ type Metadata struct {
 	OpenDocs        int       `json:"openDocs,omitempty"`
 	DirtyDocs       int       `json:"dirtyDocs,omitempty"`
 	Terminals       int       `json:"terminals,omitempty"`
-	ForwardedPorts  int       `json:"forwardedPorts,omitempty"`
 }
 
 type Info struct {
@@ -52,7 +51,6 @@ type Info struct {
 	OpenDocs        int
 	DirtyDocs       int
 	Terminals       int
-	ForwardedPorts  int
 	StartedAt       time.Time
 	LastAttachedAt  time.Time
 	Version         string
@@ -461,11 +459,6 @@ func requestShutdownWithOptions(sockPath string, force, idleOnly bool, timeout t
 					Message: fmt.Sprintf("cannot stop active daemon for %s: %d running terminal(s)", pingResp.Root, pingResp.Terminals),
 				}
 			}
-			if pingResp.ForwardedPorts > 0 {
-				return &ShutdownRefusedError{
-					Message: fmt.Sprintf("cannot stop active daemon for %s: %d forwarded port(s)", pingResp.Root, pingResp.ForwardedPorts),
-				}
-			}
 		}
 	}
 	remaining := time.Until(deadline)
@@ -546,8 +539,13 @@ func ListInDir(dir string) ([]Info, error) {
 		}
 		return nil, err
 	}
+	type probeItem struct {
+		metaPath string
+		sockPath string
+		meta     Metadata
+	}
 	knownSocks := map[string]bool{}
-	var live []Info
+	var candidates []probeItem
 	for _, entry := range entries {
 		name := entry.Name()
 		if !strings.HasSuffix(name, ".json") || strings.HasPrefix(name, ".") {
@@ -566,60 +564,103 @@ func ListInDir(dir string) ([]Info, error) {
 			sockPath = filepath.Join(dir, strings.TrimSuffix(name, ".json")+".sock")
 		}
 		knownSocks[filepath.Base(sockPath)] = true
-		resp, pingErr := Ping(sockPath, pingTimeout)
-		if pingErr != nil {
-			if !processAlive(meta.PID) {
-				RemoveFiles(sockPath, metaPath)
-			}
-			continue
-		}
-		root := resp.Root
-		if root == "" {
-			root = meta.Root
-		}
-		pid := resp.PID
-		if pid == 0 {
-			pid = meta.PID
-		}
-		id := resp.ID
-		if id == "" {
-			id = meta.ID
-		}
-		started := resp.StartedAt
-		if started.IsZero() {
-			started = meta.StartedAt
-		}
-		live = append(live, Info{
-			ID:              id,
-			PID:             pid,
-			Root:            CanonicalPath(root),
-			ConfigPath:      CanonicalPath(meta.ConfigPath),
-			SocketPath:      sockPath,
-			MetaPath:        metaPath,
-			Attached:        resp.Attached,
-			OpenDocs:        resp.OpenDocs,
-			DirtyDocs:       resp.DirtyDocs,
-			Terminals:       resp.Terminals,
-			ForwardedPorts:  resp.ForwardedPorts,
-			StartedAt:       started,
-			LastAttachedAt:  meta.LastAttachedAt,
-			Version:         meta.Version,
-			ProtocolVersion: resp.ProtocolVersion,
-			SafeShutdown:    resp.SafeShutdown,
-			IdleShutdown:    resp.IdleShutdown,
+		candidates = append(candidates, probeItem{
+			metaPath: metaPath,
+			sockPath: sockPath,
+			meta:     meta,
 		})
 	}
-	// Clean up orphaned sockets that have no matching metadata file.
+
+	var orphanSocks []string
 	for _, entry := range entries {
 		name := entry.Name()
 		if !strings.HasSuffix(name, ".sock") || knownSocks[name] {
 			continue
 		}
 		if info, err := entry.Info(); err == nil && time.Since(info.ModTime()) > 5*time.Second {
-			sockPath := filepath.Join(dir, name)
-			if _, pingErr := Ping(sockPath, 150*time.Millisecond); pingErr != nil {
-				_ = os.Remove(sockPath)
-			}
+			orphanSocks = append(orphanSocks, filepath.Join(dir, name))
+		}
+	}
+
+	results := make([]*Info, len(candidates))
+	if len(candidates) > 0 {
+		sem := make(chan struct{}, 8)
+		var wg sync.WaitGroup
+		for i, item := range candidates {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(idx int, it probeItem) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				resp, pingErr := Ping(it.sockPath, pingTimeout)
+				if pingErr != nil {
+					if !processAlive(it.meta.PID) {
+						RemoveFiles(it.sockPath, it.metaPath)
+					}
+					return
+				}
+				root := resp.Root
+				if root == "" {
+					root = it.meta.Root
+				}
+				pid := resp.PID
+				if pid == 0 {
+					pid = it.meta.PID
+				}
+				id := resp.ID
+				if id == "" {
+					id = it.meta.ID
+				}
+				started := resp.StartedAt
+				if started.IsZero() {
+					started = it.meta.StartedAt
+				}
+				info := Info{
+					ID:              id,
+					PID:             pid,
+					Root:            CanonicalPath(root),
+					ConfigPath:      CanonicalPath(it.meta.ConfigPath),
+					SocketPath:      it.sockPath,
+					MetaPath:        it.metaPath,
+					Attached:        resp.Attached,
+					OpenDocs:        resp.OpenDocs,
+					DirtyDocs:       resp.DirtyDocs,
+					Terminals:       resp.Terminals,
+					StartedAt:       started,
+					LastAttachedAt:  it.meta.LastAttachedAt,
+					Version:         it.meta.Version,
+					ProtocolVersion: resp.ProtocolVersion,
+					SafeShutdown:    resp.SafeShutdown,
+					IdleShutdown:    resp.IdleShutdown,
+				}
+				results[idx] = &info
+			}(i, item)
+		}
+		wg.Wait()
+	}
+
+	// Clean up orphaned sockets that have no matching metadata file in parallel.
+	if len(orphanSocks) > 0 {
+		sem := make(chan struct{}, 8)
+		var wg sync.WaitGroup
+		for _, sockPath := range orphanSocks {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(sp string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if _, pingErr := Ping(sp, 150*time.Millisecond); pingErr != nil {
+					_ = os.Remove(sp)
+				}
+			}(sockPath)
+		}
+		wg.Wait()
+	}
+
+	live := make([]Info, 0, len(results))
+	for _, r := range results {
+		if r != nil {
+			live = append(live, *r)
 		}
 	}
 	sort.Slice(live, func(i, j int) bool {
@@ -699,11 +740,6 @@ func StopIdleDaemon(info Info, timeout time.Duration) error {
 	if info.Terminals > 0 {
 		return &ShutdownRefusedError{
 			Message: fmt.Sprintf("cannot stop active daemon for %s: %d running terminal(s)", info.Root, info.Terminals),
-		}
-	}
-	if info.ForwardedPorts > 0 {
-		return &ShutdownRefusedError{
-			Message: fmt.Sprintf("cannot stop active daemon for %s: %d forwarded port(s)", info.Root, info.ForwardedPorts),
 		}
 	}
 	return stopDaemonWithOptions(info, false, true, timeout)

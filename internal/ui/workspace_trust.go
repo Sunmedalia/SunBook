@@ -2,7 +2,6 @@ package ui
 
 import (
 	"fmt"
-	stdpath "path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -16,14 +15,6 @@ func canonicalFolderPath(path string) string {
 	if path == "" {
 		return ""
 	}
-	if strings.HasPrefix(path, "ssh://") {
-		rest := strings.TrimPrefix(path, "ssh://")
-		slash := strings.IndexByte(rest, '/')
-		if slash < 0 {
-			return "ssh://" + rest
-		}
-		return "ssh://" + rest[:slash] + stdpath.Clean(rest[slash:])
-	}
 	if abs, err := filepath.Abs(path); err == nil {
 		path = abs
 	}
@@ -35,27 +26,10 @@ func canonicalFolderPath(path string) string {
 }
 
 func (a *App) canonicalFolderPath(dir string) string {
-	dir = strings.TrimSpace(dir)
-	if dir == "" {
-		return ""
-	}
-	if strings.HasPrefix(dir, "ssh://") {
-		return canonicalFolderPath(dir)
-	}
-	if a.isRemote() {
-		clean := a.pathClean(dir)
-		if real, err := a.workspace().EvalSymlinks(a.ctx, clean); err == nil && real != "" {
-			clean = a.pathClean(real)
-		}
-		return clean
-	}
 	return canonicalFolderPath(dir)
 }
 
 func (a *App) trustKey(dir string) string {
-	if strings.HasPrefix(dir, "ssh://") {
-		return canonicalFolderPath(dir)
-	}
 	canon := a.canonicalFolderPath(dir)
 	if canon == "" {
 		return ""
@@ -68,29 +42,6 @@ func isPathWithin(base, target string) bool {
 	target = canonicalFolderPath(target)
 	if base == "" || target == "" {
 		return false
-	}
-	baseRemote := strings.HasPrefix(base, "ssh://")
-	targetRemote := strings.HasPrefix(target, "ssh://")
-	if baseRemote != targetRemote {
-		return false
-	}
-	if baseRemote {
-		bRest := strings.TrimPrefix(base, "ssh://")
-		tRest := strings.TrimPrefix(target, "ssh://")
-		bSlash := strings.IndexByte(bRest, '/')
-		tSlash := strings.IndexByte(tRest, '/')
-		if bSlash < 0 || tSlash < 0 || bRest[:bSlash] != tRest[:tSlash] {
-			return false
-		}
-		bPath := stdpath.Clean(bRest[bSlash:])
-		tPath := stdpath.Clean(tRest[tSlash:])
-		if bPath == tPath {
-			return true
-		}
-		if bPath == "/" {
-			return strings.HasPrefix(tPath, "/")
-		}
-		return strings.HasPrefix(tPath, bPath+"/")
 	}
 	rel, err := filepath.Rel(base, target)
 	if err != nil {
@@ -207,9 +158,6 @@ func (a *App) updateWindowTitle() {
 		return
 	}
 	title := "SunBook — " + a.pathBase(a.root)
-	if t := a.workspace().Target(); t.IsRemote {
-		title += " [SSH: " + t.Authority() + "]"
-	}
 	if a.readOnly {
 		title += " [Read-Only]"
 	}
@@ -234,12 +182,10 @@ func readOnlyBlockedCommand(id string) bool {
 		"edit.comment", "edit.indent", "edit.outdent", "edit.moveUp", "edit.moveDown",
 		"search.replace", "search.workspaceReplace",
 		"language.complete", "language.codeAction", "language.rename", "language.format", "language.restart",
-		"inlineCompletion.trigger", "inlineCompletion.accept", "inlineCompletion.acceptWord",
 		"git.stage", "git.unstage", "git.commit",
 		"git.stageAll", "git.unstageAll",
 		"git.stageCHANGES", "git.stageUNTRACKED", "git.stageCONFLICTS",
-		"git.branches", "git.stash", "git.more",
-		"plugins.reviewEdits":
+		"git.branches", "git.stash", "git.more":
 		return true
 	}
 	return false
@@ -359,10 +305,6 @@ func (a *App) promptTrustFolder(dir string, current bool) {
 					a.setReadOnly(false)
 					a.refreshGit()
 					a.syncWatchDirs()
-					if a.isRemote() {
-						a.restoreHostSavedPorts()
-						a.scheduleNextPortDetect(time.Now().Add(200 * time.Millisecond))
-					}
 					for _, d := range a.docs {
 						a.startLanguage(d)
 					}
@@ -438,7 +380,7 @@ func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSave
 		_ = a.saveSession()
 	}
 	a.resetLSPForWorkspaceSwitch()
-	a.resetPluginsForWorkspaceSwitch()
+	a.bumpWorkspaceGeneration()
 	a.search.resetForWorkspaceSwitch()
 	a.fileStates = nil
 	a.maintenanceDue = nil
@@ -480,12 +422,7 @@ func (a *App) applySwitchWorkspaceInternal(path string, readOnly bool, trustSave
 		d.SetStore(a.workspace().FileStore())
 		a.addDocument(d)
 	}
-	a.syncPluginLanguageServers()
-	if a.isRemote() {
-		a.recordRecentRemote(a.workspace().Target(), path)
-	} else {
-		a.localRoot = path
-	}
+	a.syncOpenDocLSPBindings()
 	a.scanTree()
 	a.finishGitWorkspaceSwitch()
 	a.syncDaemonState(true)

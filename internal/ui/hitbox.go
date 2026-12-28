@@ -35,7 +35,6 @@ const (
 	hitSidebarInput
 	hitSidebarRow
 	hitSearchGroup
-	hitPluginCommand
 	hitModalBackdrop
 	hitFloatSurface
 )
@@ -217,20 +216,6 @@ func (r *HitboxRegistry) AddSearchGroup(g searchGroupHit) int {
 	})
 }
 
-func (r *HitboxRegistry) AddPluginCommand(h pluginCommandHit) int {
-	return r.Add(Hitbox{
-		Rect:      h.rect,
-		Layer:     hitLayerChrome,
-		Kind:      hitPluginCommand,
-		Opaque:    true,
-		WheelPass: true,
-		ID:        h.PluginID,
-		SubID:     h.CommandID,
-		Hint:      h.Title,
-		ScrollIdx: -1,
-	})
-}
-
 func (r *HitboxRegistry) AddAnchor(key string, area rect) {
 	if key == "" || area.W <= 0 || area.H <= 0 {
 		return
@@ -302,10 +287,6 @@ func paneCommandAnchorKey(cmd string, paneID int) string {
 	return "cmd:" + cmd + ":" + strconv.Itoa(paneID)
 }
 
-func pluginStatusBarAnchorKey(pluginID string) string {
-	return "plugin.statusbar:" + pluginID
-}
-
 // App bridge helpers keep legacy slice mirrors synchronized during incremental
 // test migration while routing all production hit-testing through a.hitboxes.
 func (a *App) registerButton(b button) int {
@@ -342,17 +323,11 @@ func (a *App) registerSearchGroup(g searchGroupHit) {
 	a.hitboxes.AddSearchGroup(g)
 }
 
-func (a *App) registerPluginCommand(h pluginCommandHit) {
-	a.pluginCommandHits = append(a.pluginCommandHits, h)
-	a.hitboxes.AddPluginCommand(h)
-}
-
 func (a *App) clearWorkbenchHover() {
 	a.hoverCommand = ""
 	a.hoverHint = ""
 	a.hoverPaneAction = ""
 	a.hoverDivider = nil
-	a.pluginCommandHover = ""
 	a.copyHoverBox = copyBoxRef{}
 }
 
@@ -375,18 +350,10 @@ func (a *App) resetFrameHitboxes() {
 	a.gitChangesRect = rect{}
 	a.gitLogRect = rect{}
 	a.gitLogHeader = rect{}
-	a.pluginFilterRect = rect{}
-	a.pluginListRect = rect{}
-	a.pluginListSlots = 0
-	a.pluginCommandHits = a.pluginCommandHits[:0]
 	a.sideHits = a.sideHits[:0]
 	a.modalRect = rect{}
 	if a.settingsTab != nil {
 		a.settingsTab.ResetFrameGeometry()
-	}
-	if a.remote != nil {
-		a.remote.filterRect = rect{}
-		a.remote.listRect = rect{}
 	}
 	if a.termFind != nil {
 		a.termFind.Rect = rect{}
@@ -404,12 +371,6 @@ func (a *App) resetFrameHitboxes() {
 	}
 	if a.completion != nil {
 		a.completion.Rect = rect{}
-	}
-	if a.pluginPopover != nil {
-		a.pluginPopover.Rect = rect{}
-		a.pluginPopover.BodyRect = rect{}
-		a.pluginPopover.CloseRect = rect{}
-		a.pluginPopover.AnchorRect = rect{}
 	}
 	if a.terminalMenu != nil {
 		a.terminalMenu.rect = rect{}

@@ -2,7 +2,6 @@ package ui
 
 import (
 	"context"
-	stdpath "path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -141,7 +140,7 @@ func (a *App) executeTreeIndexRequest(req *treeIndexRequest) {
 	var index fileIndex
 	if err == nil {
 		var ok bool
-		index, ok = buildFileIndexFor(req.ctx, req.root, files, usesRemotePOSIXTarget(req.ws.Target()))
+		index, ok = buildFileIndex(req.ctx, req.root, files)
 		if !ok {
 			return
 		}
@@ -235,22 +234,9 @@ type fileIndex struct {
 }
 
 func newFileIndex(root string, paths []string) fileIndex {
-	return newFileIndexFor(root, paths, false)
-}
-
-func newFileIndexFor(root string, paths []string, remote bool) fileIndex {
 	n := len(paths)
 	index := fileIndex{Paths: paths, Rel: make([]string, n), Keys: make([]string, n), Names: make([]string, n), Bases: make([]string, n)}
 	for i, path := range paths {
-		if remote {
-			if rel, err := posixRel(root, path); err == nil {
-				index.Rel[i] = rel
-				index.Keys[i] = strings.ToLower(rel)
-			}
-			index.Names[i] = stdpath.Base(path)
-			index.Bases[i] = stdpath.Base(index.Keys[i])
-			continue
-		}
 		if rel, err := filepath.Rel(root, path); err == nil {
 			index.Rel[i] = rel
 			index.Keys[i] = strings.ToLower(filepath.ToSlash(rel))
@@ -262,10 +248,6 @@ func newFileIndexFor(root string, paths []string, remote bool) fileIndex {
 }
 
 func buildFileIndex(ctx context.Context, root string, paths []string) (fileIndex, bool) {
-	return buildFileIndexFor(ctx, root, paths, false)
-}
-
-func buildFileIndexFor(ctx context.Context, root string, paths []string, remote bool) (fileIndex, bool) {
 	if ctx.Err() != nil {
 		return fileIndex{}, false
 	}
@@ -278,15 +260,6 @@ func buildFileIndexFor(ctx context.Context, root string, paths []string, remote 
 	for i, path := range paths {
 		if i&255 == 0 && ctx.Err() != nil {
 			return fileIndex{}, false
-		}
-		if remote {
-			if rel, err := posixRel(root, path); err == nil {
-				index.Rel[i] = rel
-				index.Keys[i] = strings.ToLower(rel)
-			}
-			index.Names[i] = stdpath.Base(path)
-			index.Bases[i] = stdpath.Base(index.Keys[i])
-			continue
 		}
 		if rel, err := filepath.Rel(root, path); err == nil {
 			index.Rel[i] = rel
@@ -318,33 +291,57 @@ func (a *App) filterTreeIndex(needle string) []treeEntry {
 		candidates = nil
 	}
 	var matches []int
-	check := func(i int) {
-		if index.Rel[i] != "" && fuzzyLower(index.Keys[i], needle) {
-			matches = append(matches, i)
-		}
-	}
 	if full {
-		for i := range index.Paths {
-			check(i)
+		matches = a.treeMatches[:0]
+	} else {
+		matches = make([]int, 0, min(len(candidates), 256))
+	}
+	needleASCII := isASCII(needle)
+	if full {
+		if needleASCII {
+			for i, key := range index.Keys {
+				if index.Rel[i] != "" && fuzzyLowerASCII(key, needle) {
+					matches = append(matches, i)
+				}
+			}
+		} else {
+			for i, key := range index.Keys {
+				if index.Rel[i] != "" && fuzzyLower(key, needle) {
+					matches = append(matches, i)
+				}
+			}
+		}
+	} else if needleASCII {
+		for _, i := range candidates {
+			if index.Rel[i] != "" && fuzzyLowerASCII(index.Keys[i], needle) {
+				matches = append(matches, i)
+			}
 		}
 	} else {
 		for _, i := range candidates {
-			check(i)
+			if index.Rel[i] != "" && fuzzyLower(index.Keys[i], needle) {
+				matches = append(matches, i)
+			}
 		}
 	}
 	a.treeMatchQuery, a.treeMatches = needle, matches
 	if len(matches) == 0 {
 		return nil
 	}
-	tree := make([]treeEntry, 0, len(matches))
-	remotePOSIX := a.usesRemotePOSIXPaths()
-	for _, i := range matches {
-		name := index.Rel[i]
-		if !remotePOSIX {
-			name = filepath.ToSlash(name)
-		}
-		tree = append(tree, treeEntry{Path: index.Paths[i], Name: name})
+	tree := a.treeFilterBuf[:0]
+	if cap(tree) < len(matches) {
+		tree = make([]treeEntry, 0, len(matches))
 	}
+	if filepath.Separator == '/' {
+		for _, i := range matches {
+			tree = append(tree, treeEntry{Path: index.Paths[i], Name: index.Rel[i]})
+		}
+	} else {
+		for _, i := range matches {
+			tree = append(tree, treeEntry{Path: index.Paths[i], Name: filepath.ToSlash(index.Rel[i])})
+		}
+	}
+	a.treeFilterBuf = tree
 	return tree
 }
 func (a *App) refreshTreeIndex() {

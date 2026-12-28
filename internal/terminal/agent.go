@@ -28,7 +28,6 @@ type MetadataSnapshot struct {
 	Title          string
 	BracketedPaste bool
 	AltScreen      bool
-	RemoteInspect  func(shell, title string) (Inspection, bool)
 }
 
 // Inspection holds the resolved foreground process and AI agent detection
@@ -187,11 +186,6 @@ func (s *Session) SnapshotMetadata(shell string) MetadataSnapshot {
 		BracketedPaste: s.BracketedPaste,
 		AltScreen:      s.AltScreen,
 	}
-	if s.backend != nil {
-		b := s.backend
-		snap.RemoteInspect = func(sh, title string) (Inspection, bool) { return b.Inspect(sh, title) }
-		return snap
-	}
 	if s.cmd != nil && s.cmd.Process != nil {
 		snap.ShellPID = s.cmd.Process.Pid
 	}
@@ -206,32 +200,6 @@ func (s *Session) SnapshotMetadata(shell string) MetadataSnapshot {
 // InspectSnapshot resolves the foreground process group and agent identity for
 // a previously captured MetadataSnapshot. Safe to invoke on a background goroutine.
 func InspectSnapshot(snap MetadataSnapshot) Inspection {
-	if snap.RemoteInspect != nil {
-		if insp, ok := snap.RemoteInspect(snap.Shell, snap.Title); ok {
-			insp.Title = snap.Title
-			insp.BracketedPaste = snap.BracketedPaste
-			insp.AltScreen = snap.AltScreen
-			if insp.Shell == "" {
-				insp.Shell = snap.Shell
-			}
-			// Safe client-side OSC title fallback when connected to an older remote
-			// server that ignored Title in pty.inspect. Require non-idle shell PGID
-			// evidence to avoid false positives from stale titles on idle shells.
-			if insp.Agent == "" && snap.Title != "" && insp.ShellPID > 0 && insp.ForegroundPGID > 0 && insp.ForegroundPGID != insp.ShellPID {
-				fgNorm := normalizeCommandBase(insp.Foreground)
-				if fgNorm == "" || isRuntimeWrapper(fgNorm) {
-					if spec, matched := matchAgentTitle(snap.Title); matched {
-						if insp.Foreground == "" {
-							insp.Foreground = spec.id
-						}
-						insp.Agent = spec.id
-						insp.AgentName = spec.name
-					}
-				}
-			}
-			return insp
-		}
-	}
 	var procs []ProcessInfo
 	if snap.ForegroundPGID > 0 {
 		procs = processGroupMembers(snap.ForegroundPGID)
@@ -256,18 +224,6 @@ func InspectSnapshot(snap MetadataSnapshot) Inspection {
 // agent status.
 func (s *Session) Inspect(shell string) Inspection {
 	return InspectSnapshot(s.SnapshotMetadata(shell))
-}
-
-// InspectPTY resolves the foreground process group and AI agent identity for a
-// raw PTY master file descriptor and shell PID (used by the remote server).
-func InspectPTY(ptyFd uintptr, shellPID int, shell, title string) Inspection {
-	snap := MetadataSnapshot{
-		ShellPID:       shellPID,
-		ForegroundPGID: foregroundPGID(ptyFd),
-		Shell:          filepath.Base(shell),
-		Title:          title,
-	}
-	return InspectSnapshot(snap)
 }
 
 // DetectAgent classifies the foreground process group and optional OSC title

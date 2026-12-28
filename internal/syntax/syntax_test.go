@@ -482,3 +482,32 @@ func (s *Service) Run(items []int) {
 		t.Fatalf("post-edit Go row 12 scopes = %+v, want [8, 11]", got)
 	}
 }
+
+func BenchmarkIncrementalUpdate(b *testing.B) {
+	unit := "func benchFn(x int) int {\n\tif x > 10 {\n\t\treturn x * 2\n\t}\n\treturn x + 1\n}\n\n"
+	src := "package bench\n\n" + strings.Repeat(unit, 1500)
+	buf := text.New(src)
+	doc := OpenOwned("bench.go", buf.Bytes())
+	if doc == nil {
+		b.Fatal("failed to open Go syntax doc")
+	}
+	defer doc.Close()
+	mid := buf.Len() / 2
+	vpStart := max(0, mid-4096)
+	vpEnd := min(buf.Len(), mid+4096)
+	b.SetBytes(int64(len(src)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		if i%2 == 0 {
+			buf.Apply([]text.Edit{{Start: mid, End: mid, Text: "a"}}, nil, nil)
+		} else {
+			buf.Apply([]text.Edit{{Start: mid, End: mid + 1, Text: ""}}, nil, nil)
+		}
+		edits, ok := InputEdits(buf)
+		if !ok || !doc.UpdateOwned(edits, buf.Bytes()) {
+			b.Fatal("incremental update failed")
+		}
+		_ = doc.HighlightRange(vpStart, vpEnd)
+	}
+}

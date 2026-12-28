@@ -196,3 +196,111 @@ func BenchmarkBuiltinSearch(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkTypingWithRenderCache(b *testing.B) {
+	a, _ := testApp(b)
+	v := a.view()
+	v.Doc.Path = filepath.Join(a.root, "sample.go")
+	unit := "func handleRequest(ctx context.Context, id int) error {\n\tif id > 0 {\n\t\treturn processValue(ctx, id)\n\t}\n\treturn nil\n}\n"
+	v.Doc.Buffer = text.New(strings.Repeat(unit, 100))
+	v.Set(v.Doc.Buffer.LineStart(100)+10, false)
+	a.reveal()
+	a.draw()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		if i%2 == 0 {
+			a.apply([]text.Edit{{Start: v.Head(), End: v.Head(), Text: "a"}})
+		} else {
+			a.apply([]text.Edit{{Start: v.Head() - 1, End: v.Head(), Text: ""}})
+		}
+		a.draw()
+	}
+}
+
+func BenchmarkMouseMotionNoOp(b *testing.B) {
+	a, _ := testApp(b)
+	v := a.view()
+	v.Doc.Buffer = text.New(strings.Repeat("alpha := compute(beta, gamma)\n", 100))
+	a.draw()
+	r := a.rects[0]
+	x1, y1 := r.X+10, r.Y+5
+	x2, y2 := r.X+12, r.Y+6
+	ev1 := tcell.NewEventMouse(x1, y1, tcell.ButtonNone, tcell.ModNone)
+	ev2 := tcell.NewEventMouse(x2, y2, tcell.ButtonNone, tcell.ModNone)
+	a.mouse(ev1)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		if i%2 == 0 {
+			a.mouse(ev2)
+		} else {
+			a.mouse(ev1)
+		}
+	}
+}
+
+func BenchmarkCompletionRefilter(b *testing.B) {
+	a, _ := testApp(b)
+	v := a.view()
+	v.Doc.Path = filepath.Join(a.root, "comp.go")
+	v.Doc.Buffer = text.New("package main\n\nfunc f() { refilt }\n")
+	anchor := strings.Index(v.Doc.Buffer.String(), "refilt")
+	rng := &lsp.Range{
+		Start: lsp.Position{Line: 2, Character: 11},
+		End:   lsp.Position{Line: 2, Character: 17},
+	}
+	cands := make([]completionCandidate, 1000)
+	for i := range cands {
+		label := fmt.Sprintf("handleSymbol_%04d", i)
+		if i%25 == 0 {
+			label = fmt.Sprintf("refilterCandidate_%04d", i)
+		}
+		cands[i] = completionCandidate{
+			Item: lsp.Completion{
+				Label:    label,
+				Kind:     3,
+				SortText: fmt.Sprintf("%04d_%s", i, label),
+				TextEdit: &lsp.CompletionTextEdit{Range: rng, NewText: label},
+			},
+			Source: completionSrcLSP,
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		v.Set(anchor+6, false)
+		a.completion = &completionState{
+			Doc:       v.Doc,
+			Version:   v.Doc.Buffer.Version,
+			Anchor:    anchor,
+			HasAnchor: true,
+			Head:      anchor + 6,
+			AllItems:  cands,
+			FromLSP:   true,
+		}
+		a.refilterCompletion()
+	}
+}
+
+func BenchmarkTerminalOutputWithFind(b *testing.B) {
+	a, _ := testApp(b)
+	a.cfg.Shell = testShell()
+	a.showTerminal()
+	a.draw()
+	var seed strings.Builder
+	for i := range 2000 {
+		fmt.Fprintf(&seed, "2026-12-28 INFO worker=%02d build step %04d completed ok\r\n", i%8, i)
+	}
+	a.term.Feed([]byte(seed.String()))
+	a.openTerminalFind()
+	a.termFind.Query = "worker=03"
+	a.refreshTerminalFind(false)
+	chunk := []byte(strings.Repeat("\x1b[32mPASS\x1b[0m pkg/module test_case worker=03\r\n", 8))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		a.feedTerminalTab(a.terminalActive, chunk)
+		a.draw()
+	}
+}

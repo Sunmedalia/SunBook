@@ -18,8 +18,6 @@ func (a *App) drawActivityBar() {
 		{"Explorer", "activity.explorer", "Explorer (Ctrl+Shift+E)"},
 		{"Search", "activity.search", "Search workspace (Ctrl+Shift+F)"},
 		{"Git", "activity.git", "Source Control (Ctrl+Shift+G)"},
-		{"Plugins", "activity.plugins", "Plugins: install, run and manage extensions (Ctrl+Shift+X)"},
-		{"Remote", "activity.remote", "Remote-SSH: connect to remote hosts (Ctrl+Shift+R)"},
 	}
 	for i, entry := range entries {
 		tile := rect{r.X, r.Y + i*3, r.W, 3}

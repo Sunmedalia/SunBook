@@ -306,7 +306,6 @@ type InlineVirtualKind uint8
 
 const (
 	InlineVirtualInlayHint InlineVirtualKind = iota
-	InlineVirtualGhost
 	InlineVirtualReplacePreview
 )
 
@@ -364,23 +363,82 @@ func (iv InlineVirtual) DisplayWidthAt(startCol, tabSize int) int {
 	return col - base
 }
 
-// DisplayRowKind distinguishes buffer-backed screen rows from virtual block rows.
+// DisplayRowKind distinguishes buffer-backed screen rows.
 type DisplayRowKind uint8
 
 const (
 	DisplayRowBuffer DisplayRowKind = iota
-	DisplayRowVirtualBlock
 )
-
-// GhostBlockSpec describes active inline completion ghost text for a single pane.
-type GhostBlockSpec struct {
-	Row       int
-	ByteInRow int
-	Lines     []string
-}
 
 // InlayProvider returns inline virtual text items (sorted by ByteOffset) for logical row.
 type InlayProvider func(row int) []InlineVirtual
+
+// WrapCache caches per-row WrapLine segments for a single (Buffer, Version,
+// WrapWidth, TabSize) configuration so soft-wrapped rendering and scrolling
+// avoid re-wrapping unchanged lines on every frame.
+type WrapCache struct {
+	buf       *text.Buffer
+	version   int
+	wrapWidth int
+	tabSize   int
+	rows      map[int][]WrapSegment
+}
+
+// NewWrapCache returns a bounded per-row soft-wrap cache.
+func NewWrapCache() *WrapCache {
+	return &WrapCache{rows: make(map[int][]WrapSegment, 128)}
+}
+
+func (wc *WrapCache) sync(b *text.Buffer, wrapWidth, tabSize int) {
+	if wc.buf == b && wc.version == b.Version && wc.wrapWidth == wrapWidth && wc.tabSize == tabSize {
+		return
+	}
+	// Single-line edit incremental invalidation: only evict edited rows.
+	if wc.buf == b && wc.wrapWidth == wrapWidth && wc.tabSize == tabSize &&
+		wc.version == b.Version-1 && len(b.LastEdits) > 0 && len(b.LastRemoved) == len(b.LastEdits) {
+		singleLine := true
+		for i, ed := range b.LastEdits {
+			if strings.IndexByte(ed.Text, '\n') >= 0 || strings.IndexByte(b.LastRemoved[i], '\n') >= 0 {
+				singleLine = false
+				break
+			}
+		}
+		if singleLine {
+			delta := 0
+			for _, ed := range b.LastEdits {
+				row, _ := b.Position(ed.Start + delta)
+				delete(wc.rows, row)
+				delta += len(ed.Text) - (ed.End - ed.Start)
+			}
+			wc.version = b.Version
+			return
+		}
+	}
+	clear(wc.rows)
+	wc.buf = b
+	wc.version = b.Version
+	wc.wrapWidth = wrapWidth
+	wc.tabSize = tabSize
+}
+
+func (wc *WrapCache) wrapLine(b *text.Buffer, row int, line string, width, tabSize int) []WrapSegment {
+	if wc == nil || b == nil {
+		return WrapLine(line, width, tabSize)
+	}
+	if tabSize <= 0 {
+		tabSize = 4
+	}
+	wc.sync(b, width, tabSize)
+	if segs, ok := wc.rows[row]; ok {
+		return segs
+	}
+	segs := WrapLine(line, width, tabSize)
+	if len(wc.rows) >= 512 {
+		clear(wc.rows)
+	}
+	wc.rows[row] = segs
+	return segs
+}
 
 // DisplayConfig bundles layout parameters shared across BuildVisibleRowsInto,
 // scrolling, cursor reveal, and vertical navigation.
@@ -390,6 +448,7 @@ type DisplayConfig struct {
 	Wrap      bool
 	Folds     *FoldSet
 	Inlays    InlayProvider
+	WrapCache *WrapCache
 }
 
 // InlaysAt returns inline virtual text items for row (or nil if no provider is set).
@@ -422,7 +481,6 @@ type ViewportRequest struct {
 	TopSubRow  int
 	Height     int
 	Config     DisplayConfig
-	Ghost      *GhostBlockSpec
 }
 
 // WrapSegment is one visual slice of a logical line in byte offsets relative to
@@ -443,9 +501,32 @@ func WrapLine(line string, width, tabSize int) []WrapSegment {
 	if tabSize <= 0 {
 		tabSize = 4
 	}
-	// Fast path for pure printable ASCII (no tabs, no multi-byte UTF-8, fits in one row).
-	if len(line) <= width && isSimpleASCII(line) {
-		return []WrapSegment{{StartByte: 0, EndByte: len(line), Width: len(line)}}
+	// Fast path for pure printable ASCII (no tabs, no multi-byte UTF-8).
+	if isSimpleASCII(line) {
+		if len(line) <= width {
+			return []WrapSegment{{StartByte: 0, EndByte: len(line), Width: len(line)}}
+		}
+		segs := make([]WrapSegment, 0, len(line)/width+2)
+		segStart := 0
+		for segStart < len(line) {
+			rem := len(line) - segStart
+			if rem <= width {
+				segs = append(segs, WrapSegment{StartByte: segStart, EndByte: len(line), Width: rem})
+				break
+			}
+			// Prefer wrapping after the last space in the second half of [segStart, segStart+width).
+			breakAt := segStart + width
+			half := (width + 1) / 2
+			for i := segStart + width - 1; i >= segStart+half-1; i-- {
+				if line[i] == ' ' {
+					breakAt = i + 1
+					break
+				}
+			}
+			segs = append(segs, WrapSegment{StartByte: segStart, EndByte: breakAt, Width: breakAt - segStart})
+			segStart = breakAt
+		}
+		return segs
 	}
 	var segs []WrapSegment
 	segStart := 0
@@ -807,27 +888,6 @@ type DisplayRow struct {
 	Continuation bool
 	FoldedLines  int
 	Inlays       []InlineVirtual
-
-	// GhostSplit marks that this buffer row ends early at EndByte because
-	// multi-line ghost text splits the logical line into subsequent virtual rows.
-	GhostSplit bool
-
-	// Populated when Kind == DisplayRowVirtualBlock.
-	BlockText       string
-	BlockTail       string
-	BlockAnchorOff  int
-	BlockTailOffset int
-	BlockTruncated  int
-}
-
-// HasInlineGhost reports whether dr contains an inline ghost virtual text run.
-func (dr DisplayRow) HasInlineGhost() bool {
-	for _, iv := range dr.Inlays {
-		if iv.Kind == InlineVirtualGhost {
-			return true
-		}
-	}
-	return false
 }
 
 // BuildVisibleRows constructs up to height visible DisplayRows starting at
@@ -874,33 +934,40 @@ func BuildVisibleRowsInto(dst []DisplayRow, req ViewportRequest) []DisplayRow {
 	}
 
 	for len(out) < req.Height && row < lineCount {
-		line := b.Line(row)
 		folded := req.Config.Folds.FoldedCount(row)
-		inlays := req.Config.ClampedInlaysAt(line, row)
-
-		ghostOnRow := req.Ghost != nil && req.Ghost.Row == row && len(req.Ghost.Lines) > 0 && folded == 0
-		ghostByte := 0
-		if ghostOnRow {
-			ghostByte = max(0, min(req.Ghost.ByteInRow, len(line)))
-		}
+		rawInlays := req.Config.InlaysAt(row)
 
 		if !wrap {
-			dr := DisplayRow{
+			var lineLen int
+			var inlays []InlineVirtual
+			if len(rawInlays) > 0 {
+				line := b.Line(row)
+				lineLen = len(line)
+				inlays = clampInlaysForWidth(line, rawInlays, req.Config.WrapWidth, tabSize)
+			} else {
+				lineLen = b.LineEnd(row) - b.LineStart(row)
+			}
+			out = append(out, DisplayRow{
 				Kind:        DisplayRowBuffer,
 				LogicalRow:  row,
 				SubRow:      0,
 				StartByte:   0,
-				EndByte:     len(line),
+				EndByte:     lineLen,
 				FoldedLines: folded,
 				Inlays:      inlays,
-			}
-			if ghostOnRow {
-				out = appendGhostExpandedRow(out, req.Height, b, row, line, dr, req.Ghost, ghostByte)
-			} else {
-				out = append(out, dr)
-			}
+			})
 		} else {
-			segs := WrapLineWithInlays(line, inlays, req.Config.WrapWidth, tabSize)
+			line := b.Line(row)
+			var inlays []InlineVirtual
+			var segs []WrapSegment
+			if len(rawInlays) > 0 {
+				inlays = clampInlaysForWidth(line, rawInlays, req.Config.WrapWidth, tabSize)
+			}
+			if len(inlays) == 0 && req.Config.WrapCache != nil {
+				segs = req.Config.WrapCache.wrapLine(b, row, line, req.Config.WrapWidth, tabSize)
+			} else {
+				segs = WrapLineWithInlays(line, inlays, req.Config.WrapWidth, tabSize)
+			}
 			startSeg := skipSub
 			if startSeg >= len(segs) {
 				startSeg = len(segs) - 1
@@ -922,17 +989,7 @@ func BuildVisibleRowsInto(dst []DisplayRow, req ViewportRequest) []DisplayRow {
 				if isLastSeg {
 					dr.FoldedLines = folded
 				}
-				inGhostSeg := ghostOnRow && ghostByte >= seg.StartByte && (ghostByte < seg.EndByte || (isLastSeg && ghostByte <= seg.EndByte))
-				if inGhostSeg {
-					out = appendGhostExpandedRow(out, req.Height, b, row, line, dr, req.Ghost, ghostByte)
-					if len(req.Ghost.Lines) > 1 {
-						// Remaining wrapped segments of this logical line were folded
-						// into the ghost tail (or clipped), matching single-block preview.
-						break
-					}
-				} else {
-					out = append(out, dr)
-				}
+				out = append(out, dr)
 			}
 		}
 
@@ -968,82 +1025,12 @@ func sliceInlaysForSegment(inlays []InlineVirtual, startByte, endByte int, isLas
 	return inlays[lo:hi]
 }
 
-func mergeInlineGhost(inlays []InlineVirtual, byteOff int, ghostText string) []InlineVirtual {
-	ghost := InlineVirtual{
-		ByteOffset: byteOff,
-		Text:       ghostText,
-		Kind:       InlineVirtualGhost,
-	}
-	if len(inlays) == 0 {
-		return []InlineVirtual{ghost}
-	}
-	out := make([]InlineVirtual, 0, len(inlays)+1)
-	inserted := false
-	for _, iv := range inlays {
-		// Place ghost text after inlays strictly before byteOff, and before inlays at >= byteOff
-		// (except parameter inlays before the cursor keep natural ordering).
-		if !inserted && iv.ByteOffset > byteOff {
-			out = append(out, ghost)
-			inserted = true
-		}
-		out = append(out, iv)
-	}
-	if !inserted {
-		out = append(out, ghost)
-	}
-	return out
-}
-
-func appendGhostExpandedRow(out []DisplayRow, limit int, b *text.Buffer, row int, line string, dr DisplayRow, ghost *GhostBlockSpec, ghostByte int) []DisplayRow {
-	if len(ghost.Lines) == 1 {
-		dr.Inlays = mergeInlineGhost(dr.Inlays, ghostByte, ghost.Lines[0])
-		return append(out, dr)
-	}
-	// Multi-line ghost text splits the current segment at ghostByte and inserts
-	// virtual block rows for ghost.Lines[1:], placing the remaining tail on the last virtual row.
-	lineStart := b.LineStart(row)
-	tail := ""
-	if ghostByte < dr.EndByte {
-		tail = line[ghostByte:dr.EndByte]
-	}
-	preInlays := sliceInlaysForSegment(dr.Inlays, dr.StartByte, ghostByte, true)
-	dr.EndByte = ghostByte
-	dr.GhostSplit = true
-	dr.Inlays = mergeInlineGhost(preInlays, ghostByte, ghost.Lines[0])
-	out = append(out, dr)
-
-	anchorOff := lineStart + ghostByte
-	for i := 1; i < len(ghost.Lines) && len(out) < limit; i++ {
-		vr := DisplayRow{
-			Kind:           DisplayRowVirtualBlock,
-			LogicalRow:     row,
-			SubRow:         dr.SubRow,
-			StartByte:      ghostByte,
-			EndByte:        ghostByte,
-			Continuation:   true,
-			BlockText:      ghost.Lines[i],
-			BlockAnchorOff: anchorOff,
-		}
-		if i == len(ghost.Lines)-1 {
-			vr.BlockTail = tail
-			vr.BlockTailOffset = anchorOff
-		} else if len(out) == limit-1 {
-			vr.BlockTruncated = len(ghost.Lines) - 1 - i
-		}
-		out = append(out, vr)
-	}
-	return out
-}
-
 // VisualColForOffset returns the visual column (relative to the left of dr)
 // for buffer byte byteInLine inside DisplayRow dr, accounting for tabs and
 // inline virtual text widths.
 func VisualColForOffset(line string, dr DisplayRow, byteInLine, tabSize int) int {
 	if tabSize <= 0 {
 		tabSize = 4
-	}
-	if dr.Kind == DisplayRowVirtualBlock {
-		return 0
 	}
 	target := max(dr.StartByte, min(byteInLine, dr.EndByte))
 	if len(dr.Inlays) == 0 {
@@ -1067,7 +1054,7 @@ func VisualColForOffset(line string, dr DisplayRow, byteInLine, tabSize int) int
 		}
 	}
 	// At the exact target byte: non-EOL inlay hints appear before the character at target
-	// (e.g., parameter label before argument), while EOL hints and ghost text appear after the cursor.
+	// (e.g., parameter label before argument), while EOL hints appear after the cursor.
 	for inlayIdx < len(dr.Inlays) && dr.Inlays[inlayIdx].ByteOffset <= target {
 		iv := dr.Inlays[inlayIdx]
 		if iv.ByteOffset < target || (iv.Kind == InlineVirtualInlayHint && target < len(line)) {
@@ -1081,33 +1068,10 @@ func VisualColForOffset(line string, dr DisplayRow, byteInLine, tabSize int) int
 }
 
 // DisplayOffsetAtCol maps a visual column inside DisplayRow dr to a byte offset
-// relative to the start of dr.LogicalRow (or, for DisplayRowVirtualBlock, to an
-// offset relative to the logical line start matching BlockAnchorOff/BlockTail).
+// relative to the start of dr.LogicalRow.
 func DisplayOffsetAtCol(line string, dr DisplayRow, targetCol, tabSize int) int {
 	if tabSize <= 0 {
 		tabSize = 4
-	}
-	if dr.Kind == DisplayRowVirtualBlock {
-		if dr.BlockTail == "" || targetCol <= 0 {
-			return dr.StartByte
-		}
-		col := text.Width(dr.BlockText, tabSize)
-		if targetCol < col {
-			return dr.StartByte
-		}
-		g := uniseg.NewGraphemes(dr.BlockTail)
-		for g.Next() {
-			lo, _ := g.Positions()
-			gw := max(1, g.Width())
-			if g.Str() == "\t" {
-				gw = tabSize - col%tabSize
-			}
-			if targetCol < col+gw {
-				return dr.StartByte + lo
-			}
-			col += gw
-		}
-		return dr.StartByte + len(dr.BlockTail)
 	}
 	if targetCol <= 0 {
 		return dr.StartByte
@@ -1144,11 +1108,15 @@ func DisplayOffsetAtCol(line string, dr DisplayRow, targetCol, tabSize int) int 
 }
 
 func displayRowSegmentsForLine(b *text.Buffer, row int, cfg DisplayConfig) []WrapSegment {
-	line := b.Line(row)
 	if !cfg.Wrap || cfg.WrapWidth <= 0 {
-		return []WrapSegment{{StartByte: 0, EndByte: len(line)}}
+		return []WrapSegment{{StartByte: 0, EndByte: b.LineEnd(row) - b.LineStart(row)}}
 	}
-	return WrapLineWithInlays(line, cfg.inlaysAt(row), cfg.WrapWidth, cfg.tabSize())
+	inlays := cfg.inlaysAt(row)
+	line := b.Line(row)
+	if len(inlays) == 0 && cfg.WrapCache != nil {
+		return cfg.WrapCache.wrapLine(b, row, line, cfg.WrapWidth, cfg.tabSize())
+	}
+	return WrapLineWithInlays(line, inlays, cfg.WrapWidth, cfg.tabSize())
 }
 
 func displaySubRowForByte(segs []WrapSegment, byteInLine int) int {

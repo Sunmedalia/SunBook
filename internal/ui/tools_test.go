@@ -11,7 +11,6 @@ import (
 	"sunbook/internal/config"
 	"sunbook/internal/toolmgr"
 	"sunbook/internal/toolpath"
-	"sunbook/internal/workspace"
 )
 
 func TestMissingLSPNotificationAndHotReloadExtraPathsRetry(t *testing.T) {
@@ -223,75 +222,7 @@ func TestDaemonAttachToolEnvUpdatesResolver(t *testing.T) {
 	}
 }
 
-type fakeRemoteTargetBackend struct {
-	*workspace.LocalBackend
-	target workspace.Target
-}
-
-func (b *fakeRemoteTargetBackend) Target() workspace.Target { return b.target }
-func (b *fakeRemoteTargetBackend) TrustKey(dir string) string {
-	return "ssh://" + b.target.Authority() + filepath.ToSlash(filepath.Clean(dir))
-}
-
-func TestRemoteToggleServerDisabledPersistsExplicitFalseAcrossReload(t *testing.T) {
-	a, _ := testApp(t)
-	cfgPath := filepath.Join(t.TempDir(), "config.json")
-	if err := os.WriteFile(cfgPath, []byte(`{"servers":{"python":{"disabled":true}}}`), 0644); err != nil {
-		t.Fatal(err)
-	}
-	loaded, err := config.Load(cfgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	a.cfg = loaded
-	a.readOnly = true // prevent spawning a real pyright subprocess during unit test
-	a.ws = &fakeRemoteTargetBackend{
-		LocalBackend: workspace.NewLocalBackend(),
-		target: workspace.Target{
-			IsRemote:    true,
-			Host:        "devbox",
-			DisplayHost: "devbox",
-		},
-	}
-
-	if !a.cfg.EffectiveServerForHost("devbox", "python").Disabled {
-		t.Fatal("expected python to start disabled on devbox via global config")
-	}
-
-	// Re-enable python on devbox only; global python must stay disabled.
-	a.toggleServerDisabled("python", false)
-	if a.cfg.EffectiveServerForHost("devbox", "python").Disabled {
-		t.Fatal("expected python enabled on devbox after toggleServerDisabled(false)")
-	}
-	if !a.cfg.Servers["python"].Disabled {
-		t.Fatal("expected global servers.python.disabled to remain true")
-	}
-
-	// Reload from disk and verify explicit false persisted.
-	reloaded, err := config.Load(cfgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reloaded.EffectiveServerForHost("devbox", "python").Disabled {
-		t.Fatal("expected devbox python re-enable to persist across config.Load")
-	}
-	a.reloadConfigFromDisk(true, false)
-	if a.cfg.EffectiveServerForHost("devbox", "python").Disabled {
-		t.Fatal("expected devbox python to remain enabled after reloadConfigFromDisk")
-	}
-
-	// Toggle back to disabled on devbox.
-	a.toggleServerDisabled("python", true)
-	reloaded2, err := config.Load(cfgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reloaded2.EffectiveServerForHost("devbox", "python").Disabled {
-		t.Fatal("expected devbox python disabled after toggling back to true")
-	}
-}
-
-func TestDaemonToolEnvPreservedAcrossSSHSwitchAndDisconnect(t *testing.T) {
+func TestDaemonToolEnvUpdatedOnClientAttach(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("unix executable permission test")
 	}
@@ -313,7 +244,7 @@ func TestDaemonToolEnvPreservedAcrossSSHSwitchAndDisconnect(t *testing.T) {
 		}
 	}
 
-	// 1. Daemon client attaches while local workspace is active.
+	// 1. Daemon client attaches with ToolEnv.
 	a.attachClient(AttachEvent{
 		Screen:  newDetachedScreen(110, 32),
 		ToolEnv: map[string]string{"PATH": dir1},
@@ -323,122 +254,16 @@ func TestDaemonToolEnvPreservedAcrossSSHSwitchAndDisconnect(t *testing.T) {
 		t.Fatalf("expected attached-tool-1 on local resolver after attach, got res=%+v err=%v", res, err)
 	}
 
-	// 2. Switch to a remote SSH workspace: localToolResolver must retain ToolEnv.
-	a.ws = &fakeRemoteTargetBackend{
-		LocalBackend: workspace.NewLocalBackend(),
-		target: workspace.Target{
-			IsRemote:    true,
-			Host:        "devbox",
-			DisplayHost: "devbox",
-		},
-	}
-	a.configureWorkspaceTools()
-	res, err = a.localToolResolver().Resolve(toolpath.ResolveRequest{Primary: toolpath.Candidate{Command: "attached-tool-1"}})
-	if err != nil || res.Path != tool1 {
-		t.Fatalf("expected attached-tool-1 still resolvable while remote workspace is active, got res=%+v err=%v", res, err)
-	}
-
-	// 3. New daemon client attaches while remote workspace is active with updated ToolEnv.
+	// 2. New daemon client attaches with updated ToolEnv.
 	a.attachClient(AttachEvent{
 		Screen:  newDetachedScreen(110, 32),
 		ToolEnv: map[string]string{"PATH": dir2},
 	})
-	res, err = a.localToolResolver().Resolve(toolpath.ResolveRequest{Primary: toolpath.Candidate{Command: "attached-tool-2"}})
-	if err != nil || res.Path != tool2 {
-		t.Fatalf("expected updated attached-tool-2 accepted while remote workspace is active, got res=%+v err=%v", res, err)
-	}
-
-	// 4. Disconnect from SSH back to local workspace: new LocalBackend must keep ToolEnv.
-	a.disconnectRemote()
-	if a.isRemote() {
-		t.Fatal("expected local workspace after disconnectRemote")
-	}
 	res, err = a.workspace().ResolveTool(context.Background(), toolpath.ResolveRequest{
 		Primary: toolpath.Candidate{Command: "attached-tool-2"},
 	})
 	if err != nil || res.Path != tool2 {
-		t.Fatalf("expected attached-tool-2 preserved on local workspace after disconnectRemote, got res=%+v err=%v", res, err)
-	}
-}
-
-func TestSSHHostOverridesKeyedByHostAliasNotAuthority(t *testing.T) {
-	a, _ := testApp(t)
-	cfgPath := filepath.Join(t.TempDir(), "config.json")
-	raw := `{
-		"ssh": {
-			"hosts": {
-				"devbox": {
-					"extraPaths": ["/srv/devbox/bin"],
-					"tools": {"rg": "/srv/devbox/bin/rg"},
-					"servers": {
-						"python": {"command": "/srv/devbox/bin/basedpyright-langserver", "args": ["--stdio"]}
-					}
-				}
-			}
-		}
-	}`
-	if err := os.WriteFile(cfgPath, []byte(raw), 0644); err != nil {
-		t.Fatal(err)
-	}
-	loaded, err := config.Load(cfgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	a.cfg = loaded
-	a.readOnly = true
-	a.ws = &fakeRemoteTargetBackend{
-		LocalBackend: workspace.NewLocalBackend(),
-		target: workspace.Target{
-			IsRemote:    true,
-			Host:        "devbox",
-			DisplayHost: "alice@devbox:2222",
-			User:        "alice",
-			Port:        2222,
-		},
-	}
-
-	// Verify target keeps full authority for display/trust while HostKey uses SSH alias.
-	if got := a.workspace().Target().Authority(); got != "alice@devbox:2222" {
-		t.Fatalf("expected Authority()=alice@devbox:2222, got %q", got)
-	}
-	if got := a.workspace().Target().HostKey(); got != "devbox" {
-		t.Fatalf("expected HostKey()=devbox, got %q", got)
-	}
-	if got := a.trustKey("/srv/proj"); !strings.Contains(got, "alice@devbox:2222") {
-		t.Fatalf("expected trustKey to keep full authority, got %q", got)
-	}
-
-	// 1. currentToolExecOptions resolves ssh.hosts.devbox extraPaths and tools overrides.
-	execOpts := a.currentToolExecOptions()
-	if len(execOpts.ExtraPaths) != 1 || execOpts.ExtraPaths[0] != "/srv/devbox/bin" {
-		t.Fatalf("expected devbox extraPaths applied for alice@devbox:2222, got %+v", execOpts.ExtraPaths)
-	}
-	if execOpts.ToolOverrides["rg"] != "/srv/devbox/bin/rg" {
-		t.Fatalf("expected devbox tools.rg applied for alice@devbox:2222, got %+v", execOpts.ToolOverrides)
-	}
-
-	// 2. resolveLanguage uses ssh.hosts.devbox python server instead of falling back to global pyright.
-	rl, ok := a.resolveLanguage("/srv/proj/main.py")
-	if !ok || rl.Server.Command != "/srv/devbox/bin/basedpyright-langserver" {
-		t.Fatalf("expected devbox python server for alice@devbox:2222, got ok=%v rl=%+v", ok, rl)
-	}
-
-	// 3. Tools Manager writes (e.g. toggleServerDisabled) target ssh.hosts.devbox, NOT ssh.hosts["alice@devbox:2222"].
-	a.toggleServerDisabled("python", true)
-	if _, wrongKey := a.cfg.SSH.Hosts["alice@devbox:2222"]; wrongKey {
-		t.Fatal("toggleServerDisabled must not create ssh.hosts entry keyed by user@host:port")
-	}
-	reloaded, err := config.Load(cfgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reloaded.EffectiveServerForHost("devbox", "python").Disabled {
-		t.Fatal("expected python disabled under ssh.hosts.devbox after save & reload")
-	}
-	a.reloadConfigFromDisk(true, false)
-	rl2, ok := a.resolveLanguage("/srv/proj/main.py")
-	if !ok || !rl2.Server.Disabled {
-		t.Fatalf("expected reloaded devbox python server to remain disabled, got ok=%v rl=%+v", ok, rl2)
+		t.Fatalf("expected updated attached-tool-2 after re-attach, got res=%+v err=%v", res, err)
 	}
 }
 

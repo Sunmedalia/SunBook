@@ -953,17 +953,6 @@ func TestRequestIdleShutdownRefusesAttachedAndTerminals(t *testing.T) {
 	default:
 	}
 
-	// 2b. Refuse when detached but holding active forwarded ports.
-	srv.UpdateState(StateSnapshot{Root: root, Attached: false, OpenDocs: 1, DirtyDocs: 0, Terminals: 0, ForwardedPorts: 2})
-	if err := RequestIdleShutdown(srv.SocketPath(), time.Second); !errors.Is(err, ErrShutdownRefused) {
-		t.Fatalf("expected ErrShutdownRefused with active forwarded ports, got %v", err)
-	}
-	select {
-	case <-srv.ShutdownCh():
-		t.Fatal("daemon should remain alive while forwarded ports are active")
-	default:
-	}
-
 	// 3. Server-side handler atomically refuses idleOnly even if cached state looked idle.
 	srv.UpdateState(StateSnapshot{Root: root, Attached: false, OpenDocs: 1, DirtyDocs: 0, Terminals: 0})
 	srv.SetShutdownHandlerWithOptions(func(force, idleOnly bool, _ time.Duration) error {
@@ -1103,5 +1092,36 @@ func TestCollectClientEnvForwardsSSHClientAndExcludesMultiplexerVars(t *testing.
 	}
 	if _, ok := env["STY"]; ok {
 		t.Fatalf("STY must not be forwarded into daemon process env, got %q", env["STY"])
+	}
+}
+
+func BenchmarkDaemonFrameRoundtrip(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		typ  byte
+		size int
+	}{
+		{"stdin_64B", FrameStdin, 64},
+		{"stdout_8KB", FrameStdout, 8192},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			payload := bytes.Repeat([]byte("A"), tc.size)
+			var wire bytes.Buffer
+			wire.Grow(tc.size + 16)
+			readBuf := make([]byte, 0, tc.size)
+			b.SetBytes(int64(tc.size))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				wire.Reset()
+				if err := WriteFrame(&wire, tc.typ, payload); err != nil {
+					b.Fatal(err)
+				}
+				_, got, err := ReadFrameInto(&wire, readBuf)
+				if err != nil || len(got) != tc.size {
+					b.Fatalf("ReadFrameInto failed: len=%d err=%v", len(got), err)
+				}
+			}
+		})
 	}
 }

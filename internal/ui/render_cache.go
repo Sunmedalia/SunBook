@@ -1,10 +1,10 @@
 package ui
 
 import (
-	"runtime"
 	"sort"
-	"sync"
-	"weak"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/rivo/uniseg"
 	"sunbook/internal/text"
@@ -49,9 +49,18 @@ func (s renderCacheStats) totalLineSegmentations() uint64 {
 type graphemeCacheEntry struct {
 	row       int
 	graphemes []cachedGrapheme
+	asciiOnly bool
+	asciiLen  int
 	lastFrame uint64
 	prev      *graphemeCacheEntry
 	next      *graphemeCacheEntry
+}
+
+func (g *graphemeCacheEntry) count() int {
+	if g.asciiOnly {
+		return g.asciiLen
+	}
+	return len(g.graphemes)
 }
 
 type indentCacheEntry struct {
@@ -119,13 +128,138 @@ func (e *bufferRenderCache) clearIndent() {
 	e.scopeTail = nil
 }
 
-func (e *bufferRenderCache) syncVersion(version int) {
-	if e.version == version {
+type lineIndentMeta struct {
+	indent     int
+	blank      bool
+	closeStart bool
+	openEnd    bool
+}
+
+func computeLineIndentMeta(line string, tabSize int) lineIndentMeta {
+	indent, blank := lineIndentInfo(line, tabSize)
+	if blank {
+		return lineIndentMeta{indent: indent, blank: true}
+	}
+	trimmed := strings.TrimSpace(line)
+	return lineIndentMeta{
+		indent:     indent,
+		blank:      false,
+		closeStart: startsWithClosingDelim(trimmed),
+		openEnd:    endsWithOpeningDelim(trimmed),
+	}
+}
+
+func computeLineIndentMetaParts(prefix, middle, suffix string, tabSize int) lineIndentMeta {
+	if tabSize <= 0 {
+		tabSize = 4
+	}
+	parts := [3]string{prefix, middle, suffix}
+	indent := 0
+	blank := true
+	var firstNonSpace byte
+	for _, s := range parts {
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c == ' ' {
+				indent++
+			} else if c == '\t' {
+				indent += tabSize - indent%tabSize
+			} else {
+				blank = false
+				goto foundFirst
+			}
+		}
+	}
+foundFirst:
+	if blank {
+		return lineIndentMeta{indent: indent, blank: true}
+	}
+	// Find first non-whitespace byte (for startsWithClosingDelim) and last
+	// non-whitespace byte (for endsWithOpeningDelim), matching strings.TrimSpace.
+	for _, s := range parts {
+		for i := 0; i < len(s); {
+			r, sz := utf8.DecodeRuneInString(s[i:])
+			if !unicode.IsSpace(r) {
+				if sz == 1 {
+					firstNonSpace = s[i]
+				}
+				goto foundStart
+			}
+			i += sz
+		}
+	}
+foundStart:
+	var lastNonSpace byte
+	for p := 2; p >= 0; p-- {
+		s := parts[p]
+		for i := len(s); i > 0; {
+			r, sz := utf8.DecodeLastRuneInString(s[:i])
+			if !unicode.IsSpace(r) {
+				if sz == 1 {
+					lastNonSpace = s[i-1]
+				}
+				goto foundEnd
+			}
+			i -= sz
+		}
+	}
+foundEnd:
+	closeStart := firstNonSpace == '}' || firstNonSpace == ']' || firstNonSpace == ')'
+	openEnd := lastNonSpace == '{' || lastNonSpace == '[' || lastNonSpace == '(' || lastNonSpace == ':'
+	return lineIndentMeta{
+		indent:     indent,
+		blank:      false,
+		closeStart: closeStart,
+		openEnd:    openEnd,
+	}
+}
+
+func (e *bufferRenderCache) syncVersion(b *text.Buffer) {
+	if e.version == b.Version {
 		return
+	}
+	if e.version == b.Version-1 && len(b.LastEdits) > 0 && len(b.LastRemoved) == len(b.LastEdits) {
+		singleLine := true
+		for i, ed := range b.LastEdits {
+			if strings.IndexByte(ed.Text, '\n') >= 0 || strings.IndexByte(b.LastRemoved[i], '\n') >= 0 {
+				singleLine = false
+				break
+			}
+		}
+		if singleLine {
+			indentChanged := e.indentTabSize <= 0 || len(b.LastEdits) > 1
+			delta := 0
+			for i, ed := range b.LastEdits {
+				newStart := ed.Start + delta
+				row, colByte := b.Position(newStart)
+				if ent := e.graphemes[row]; ent != nil {
+					e.removeGraphemeEntry(ent)
+				}
+				if !indentChanged {
+					newLine := b.Line(row)
+					endCol := colByte + len(ed.Text)
+					if colByte >= 0 && endCol <= len(newLine) {
+						newMeta := computeLineIndentMeta(newLine, e.indentTabSize)
+						oldMeta := computeLineIndentMetaParts(newLine[:colByte], b.LastRemoved[i], newLine[endCol:], e.indentTabSize)
+						if newMeta != oldMeta {
+							indentChanged = true
+						}
+					} else {
+						indentChanged = true
+					}
+				}
+				delta += len(ed.Text) - (ed.End - ed.Start)
+			}
+			if indentChanged {
+				e.clearIndent()
+			}
+			e.version = b.Version
+			return
+		}
 	}
 	e.clearGraphemes()
 	e.clearIndent()
-	e.version = version
+	e.version = b.Version
 	e.indentTabSize = 0
 }
 
@@ -169,7 +303,7 @@ func (e *bufferRenderCache) pushGraphemeFront(ent *graphemeCacheEntry) {
 	}
 	e.graphemeHead = ent
 	e.graphemes[ent.row] = ent
-	e.totalGraphemes += len(ent.graphemes)
+	e.totalGraphemes += ent.count()
 }
 
 func (e *bufferRenderCache) removeGraphemeEntry(ent *graphemeCacheEntry) {
@@ -189,7 +323,7 @@ func (e *bufferRenderCache) removeGraphemeEntry(ent *graphemeCacheEntry) {
 	ent.prev = nil
 	ent.next = nil
 	delete(e.graphemes, ent.row)
-	e.totalGraphemes -= len(ent.graphemes)
+	e.totalGraphemes -= ent.count()
 }
 
 func (e *bufferRenderCache) moveIndentToFront(ent *indentCacheEntry) {
@@ -374,7 +508,7 @@ func (rc *renderCache) entryFor(b *text.Buffer) *bufferRenderCache {
 	rc.clock++
 	if e := rc.buffers[b]; e != nil {
 		e.lastUse = rc.clock
-		e.syncVersion(b.Version)
+		e.syncVersion(b)
 		return e
 	}
 	if rc.maxBuffers > 0 {
@@ -408,6 +542,16 @@ func normalizeRenderTabSize(tabSize int) int {
 	return tabSize
 }
 
+func isPureASCIILine(line string) bool {
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if c != '\t' && (c < 0x20 || c >= 0x7f) {
+			return false
+		}
+	}
+	return true
+}
+
 // segmentLineGraphemes splits line into UAX #29 grapheme clusters and records
 // their byte boundaries and lossless base display widths (max(1, uniseg.Width())).
 func segmentLineGraphemes(line string) []cachedGrapheme {
@@ -416,15 +560,7 @@ func segmentLineGraphemes(line string) []cachedGrapheme {
 	}
 	// Pure printable ASCII + tab lines have 1-byte grapheme clusters of base
 	// width 1 and no control characters (tabs are expanded dynamically by col).
-	asciiOnly := true
-	for i := 0; i < len(line); i++ {
-		c := line[i]
-		if c != '\t' && (c < 0x20 || c >= 0x7f) {
-			asciiOnly = false
-			break
-		}
-	}
-	if asciiOnly {
+	if isPureASCIILine(line) {
 		out := make([]cachedGrapheme, len(line))
 		for i := 0; i < len(line); i++ {
 			out[i] = cachedGrapheme{
@@ -475,12 +611,13 @@ func segmentLineGraphemes(line string) []cachedGrapheme {
 // in the current frame, it declines admission so an over-budget stationary
 // viewport keeps reusing its in-budget cached rows across frames instead of
 // thrashing every row on every frame.
-func (rc *renderCache) admitGraphemeRow(e *bufferRenderCache, row int, gs []cachedGrapheme) {
-	if rc.maxGraphemesPerBuf > 0 && len(gs) > rc.maxGraphemesPerBuf {
+func (rc *renderCache) admitGraphemeEntry(e *bufferRenderCache, ent *graphemeCacheEntry) {
+	n := ent.count()
+	if rc.maxGraphemesPerBuf > 0 && n > rc.maxGraphemesPerBuf {
 		return
 	}
 	needRows := rc.maxGraphemeRows > 0 && len(e.graphemes) >= rc.maxGraphemeRows
-	needGraphemes := rc.maxGraphemesPerBuf > 0 && e.totalGraphemes+len(gs) > rc.maxGraphemesPerBuf
+	needGraphemes := rc.maxGraphemesPerBuf > 0 && e.totalGraphemes+n > rc.maxGraphemesPerBuf
 	if needRows || needGraphemes {
 		// Check whether enough stale entries (lastFrame < rc.frameID) exist at
 		// the LRU tail to satisfy both caps without evicting current-frame rows.
@@ -488,26 +625,26 @@ func (rc *renderCache) admitGraphemeRow(e *bufferRenderCache, row int, gs []cach
 		reclaimGraphemes := 0
 		for cur := e.graphemeTail; cur != nil && cur.lastFrame < rc.frameID; cur = cur.prev {
 			reclaimRows++
-			reclaimGraphemes += len(cur.graphemes)
+			reclaimGraphemes += cur.count()
 			rowsOK := rc.maxGraphemeRows <= 0 || len(e.graphemes)-reclaimRows < rc.maxGraphemeRows
-			graphOK := rc.maxGraphemesPerBuf <= 0 || e.totalGraphemes-reclaimGraphemes+len(gs) <= rc.maxGraphemesPerBuf
+			graphOK := rc.maxGraphemesPerBuf <= 0 || e.totalGraphemes-reclaimGraphemes+n <= rc.maxGraphemesPerBuf
 			if rowsOK && graphOK {
 				for i := 0; i < reclaimRows; i++ {
 					e.removeGraphemeEntry(e.graphemeTail)
 					rc.stats.evictedRows++
 				}
-				e.pushGraphemeFront(&graphemeCacheEntry{
-					row:       row,
-					graphemes: gs,
-					lastFrame: rc.frameID,
-				})
+				e.pushGraphemeFront(ent)
 				return
 			}
 		}
 		// Not enough stale entries: preserve current-frame rows by declining admission.
 		return
 	}
-	e.pushGraphemeFront(&graphemeCacheEntry{
+	e.pushGraphemeFront(ent)
+}
+
+func (rc *renderCache) admitGraphemeRow(e *bufferRenderCache, row int, gs []cachedGrapheme) {
+	rc.admitGraphemeEntry(e, &graphemeCacheEntry{
 		row:       row,
 		graphemes: gs,
 		lastFrame: rc.frameID,
@@ -532,6 +669,9 @@ func (rc *renderCache) lineGraphemes(b *text.Buffer, row int, line string) ([]ca
 		ent.lastFrame = rc.frameID
 		e.moveGraphemeToFront(ent)
 		rc.stats.graphemeHits++
+		if ent.asciiOnly && ent.graphemes == nil {
+			ent.graphemes = segmentLineGraphemes(line)
+		}
 		return ent.graphemes, true
 	}
 	// A line has at most len(line) graphemes. When even that bound may not fit
@@ -544,6 +684,49 @@ func (rc *renderCache) lineGraphemes(b *text.Buffer, row int, line string) ([]ca
 	gs := segmentLineGraphemes(line)
 	rc.admitGraphemeRow(e, row, gs)
 	return gs, true
+}
+
+// lineGraphemeEntry returns a cached or newly admitted graphemeCacheEntry without
+// allocating a []cachedGrapheme slice for pure-ASCII lines.
+func (rc *renderCache) lineGraphemeEntry(b *text.Buffer, row int, line string) (*graphemeCacheEntry, bool) {
+	if rc == nil || rc.disabled || b == nil {
+		return nil, false
+	}
+	if len(line) == 0 {
+		return nil, true
+	}
+	if rc.maxLineBytes > 0 && len(line) > rc.maxLineBytes {
+		return nil, false
+	}
+	e := rc.entryFor(b)
+	if ent := e.graphemes[row]; ent != nil {
+		ent.lastFrame = rc.frameID
+		e.moveGraphemeToFront(ent)
+		rc.stats.graphemeHits++
+		return ent, true
+	}
+	if !rc.graphemeRoomFor(e, len(line)) {
+		return nil, false
+	}
+	rc.stats.graphemeMisses++
+	if isPureASCIILine(line) {
+		ent := &graphemeCacheEntry{
+			row:       row,
+			asciiOnly: true,
+			asciiLen:  len(line),
+			lastFrame: rc.frameID,
+		}
+		rc.admitGraphemeEntry(e, ent)
+		return ent, true
+	}
+	gs := segmentLineGraphemes(line)
+	ent := &graphemeCacheEntry{
+		row:       row,
+		graphemes: gs,
+		lastFrame: rc.frameID,
+	}
+	rc.admitGraphemeEntry(e, ent)
+	return ent, true
 }
 
 // graphemeRoomFor reports whether a row of n graphemes can be admitted into e,
@@ -562,14 +745,14 @@ func (rc *renderCache) graphemeRoomFor(e *bufferRenderCache, n int) bool {
 			return false
 		}
 		rows--
-		total -= len(cur.graphemes)
+		total -= cur.count()
 	}
 	return true
 }
 
-// cachedLineGraphemes returns the graphemes for (b, b.Version, row) only when
-// they are already cached; it never segments or admits a line.
-func (rc *renderCache) cachedLineGraphemes(b *text.Buffer, row int, line string) ([]cachedGrapheme, bool) {
+// cachedLineGraphemeEntry returns the cached entry for (b, b.Version, row) only
+// when it is already cached; it never segments or admits a line.
+func (rc *renderCache) cachedLineGraphemeEntry(b *text.Buffer, row int, line string) (*graphemeCacheEntry, bool) {
 	if rc == nil || rc.disabled || b == nil {
 		return nil, false
 	}
@@ -581,9 +764,26 @@ func (rc *renderCache) cachedLineGraphemes(b *text.Buffer, row int, line string)
 		ent.lastFrame = rc.frameID
 		e.moveGraphemeToFront(ent)
 		rc.stats.graphemeHits++
-		return ent.graphemes, true
+		return ent, true
 	}
 	return nil, false
+}
+
+func columnFromASCII(seg string, relOffset, tab int) int {
+	if relOffset <= 0 {
+		return 0
+	}
+	tab = max(1, tab)
+	limit := min(relOffset, len(seg))
+	col := 0
+	for i := 0; i < limit; i++ {
+		if seg[i] == '\t' {
+			col += tab - col%tab
+		} else {
+			col++
+		}
+	}
+	return col
 }
 
 func columnFromGraphemes(gs []cachedGrapheme, startByte, relOffset, tab int) int {
@@ -617,8 +817,14 @@ func (rc *renderCache) segmentColumn(b *text.Buffer, row int, line string, start
 	}
 	// Reuse the row only if drawing already cached it; a row that was not
 	// admitted falls back to text.Column, which scans just the prefix.
-	if gs, ok := rc.cachedLineGraphemes(b, row, line); ok {
-		if sub, aligned := sliceCachedGraphemes(gs, startByte, endByte); aligned {
+	if ent, ok := rc.cachedLineGraphemeEntry(b, row, line); ok {
+		if ent == nil {
+			return 0
+		}
+		if ent.asciiOnly {
+			return columnFromASCII(line[startByte:endByte], relOffset, tab)
+		}
+		if sub, aligned := sliceCachedGraphemes(ent.graphemes, startByte, endByte); aligned {
 			return columnFromGraphemes(sub, startByte, relOffset, tab)
 		}
 	}
@@ -729,9 +935,11 @@ func sliceCachedGraphemes(gs []cachedGrapheme, startByte, endByte int) ([]cached
 type graphemeIter struct {
 	line      string
 	startByte int
+	endByte   int
 	cached    []cachedGrapheme
 	idx       int
 	g         *uniseg.Graphemes
+	ascii     bool
 	useRaw    bool
 
 	lo      int
@@ -742,8 +950,20 @@ type graphemeIter struct {
 }
 
 func newGraphemeIter(rc *renderCache, b *text.Buffer, row int, line string, startByte, endByte int) graphemeIter {
-	if gs, ok := rc.lineGraphemes(b, row, line); ok {
-		if sub, aligned := sliceCachedGraphemes(gs, startByte, endByte); aligned {
+	if ent, ok := rc.lineGraphemeEntry(b, row, line); ok {
+		if ent == nil {
+			return graphemeIter{line: line, startByte: startByte, endByte: startByte}
+		}
+		if ent.asciiOnly {
+			return graphemeIter{
+				line:      line,
+				startByte: startByte,
+				endByte:   endByte,
+				idx:       startByte,
+				ascii:     true,
+			}
+		}
+		if sub, aligned := sliceCachedGraphemes(ent.graphemes, startByte, endByte); aligned {
 			return graphemeIter{
 				line:      line,
 				startByte: startByte,
@@ -763,6 +983,19 @@ func newGraphemeIter(rc *renderCache, b *text.Buffer, row int, line string, star
 }
 
 func (it *graphemeIter) next() bool {
+	if it.ascii {
+		if it.idx >= it.endByte {
+			return false
+		}
+		i := it.idx
+		it.idx = i + 1
+		it.lo = i
+		it.hi = i + 1
+		it.width = 1
+		it.isTab = it.line[i] == '\t'
+		it.hasCtrl = false
+		return true
+	}
 	if !it.useRaw {
 		if it.idx >= len(it.cached) {
 			return false
@@ -788,48 +1021,21 @@ func (it *graphemeIter) next() bool {
 	return true
 }
 
-// appRenderCacheRegistry associates each live App with its own renderCache
-// using weak pointers + runtime.AddCleanup so neither App nor cached buffers
-// leak after an App becomes unreachable.
-var appRenderCacheRegistry struct {
-	mu      sync.Mutex
-	entries map[weak.Pointer[App]]*renderCache
-}
-
-func cleanupAppRenderCache(wp weak.Pointer[App]) {
-	appRenderCacheRegistry.mu.Lock()
-	delete(appRenderCacheRegistry.entries, wp)
-	appRenderCacheRegistry.mu.Unlock()
-}
-
 func (a *App) renderCache() *renderCache {
 	if a == nil {
 		return nil
 	}
-	wp := weak.Make(a)
-	appRenderCacheRegistry.mu.Lock()
-	if appRenderCacheRegistry.entries == nil {
-		appRenderCacheRegistry.entries = make(map[weak.Pointer[App]]*renderCache)
+	if a.rc == nil {
+		a.rc = newRenderCache()
 	}
-	rc := appRenderCacheRegistry.entries[wp]
-	if rc == nil {
-		rc = newRenderCache()
-		appRenderCacheRegistry.entries[wp] = rc
-		runtime.AddCleanup(a, cleanupAppRenderCache, wp)
-	}
-	appRenderCacheRegistry.mu.Unlock()
-	return rc
+	return a.rc
 }
 
 func (a *App) peekRenderCache() *renderCache {
 	if a == nil {
 		return nil
 	}
-	wp := weak.Make(a)
-	appRenderCacheRegistry.mu.Lock()
-	rc := appRenderCacheRegistry.entries[wp]
-	appRenderCacheRegistry.mu.Unlock()
-	return rc
+	return a.rc
 }
 
 func (a *App) setRenderCacheDisabled(disabled bool) {
@@ -861,14 +1067,6 @@ func (a *App) hasLiveBuffer(b *text.Buffer) bool {
 	}
 	if a.preview != nil && a.preview.Buffer == b {
 		return true
-	}
-	if p := a.pluginPreview(); p != nil {
-		if p.StaticBuffer == b {
-			return true
-		}
-		if p.Outcome.doc != nil && p.Outcome.doc.Buffer == b {
-			return true
-		}
 	}
 	for _, v := range a.views {
 		if v != nil && v.Doc != nil && v.Doc.Buffer == b {

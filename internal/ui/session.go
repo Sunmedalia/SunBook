@@ -274,8 +274,6 @@ func (a *App) restoreSessionV2(sess workspaceSession) bool {
 			return nil
 		}
 		a.docs = append(a.docs, d)
-		a.scheduleHighlight(d)
-		a.startLanguage(d)
 		opened[rawPath] = d
 		opened[resolved] = d
 		opened[d.Path] = d
@@ -367,6 +365,14 @@ func (a *App) restoreSessionV2(sess workspaceSession) bool {
 	a.focus = "editor"
 	a.lastMirroredSplitRatio = a.splitRatio
 	a.syncLegacyMirrors()
+	seenActive := map[*editor.Document]bool{}
+	for _, p := range a.editorPanes() {
+		if p != nil && p.ActiveDoc != nil && !seenActive[p.ActiveDoc] {
+			seenActive[p.ActiveDoc] = true
+			a.scheduleHighlight(p.ActiveDoc)
+			a.startLanguage(p.ActiveDoc)
+		}
+	}
 	return true
 }
 
@@ -432,5 +438,13 @@ func (a *App) restoreSessionV1(sess workspaceSession) bool {
 	a.focus = "editor"
 	a.lastMirroredSplitRatio = a.splitRatio
 	a.syncLegacyMirrors()
+	seenActive := map[*editor.Document]bool{}
+	for _, p := range a.editorPanes() {
+		if p != nil && p.ActiveDoc != nil && !seenActive[p.ActiveDoc] {
+			seenActive[p.ActiveDoc] = true
+			a.scheduleHighlight(p.ActiveDoc)
+			a.startLanguage(p.ActiveDoc)
+		}
+	}
 	return true
 }

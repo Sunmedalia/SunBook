@@ -321,43 +321,25 @@ func (a *App) startSessionForTabInRect(tab *terminalTab, dir string, r rect) (*t
 	fg, bg := a.terminalThemeColors()
 	if dir == "" {
 		dir = a.root
-	} else if !a.isRemote() {
+	} else {
 		if st, err := os.Stat(dir); err != nil || !st.IsDir() {
 			dir = a.root
 		}
 	}
 	tab.cwd = dir
 
-	var args []string
-	var targetHost string
-	if !a.isRemote() {
-		args = a.cfg.ShellArgs
-	} else {
-		targetHost = a.workspace().Target().Host
-	}
 	var sessionRef *terminal.Session
 	s, err := a.workspace().StartTerminalWithOptions(a.ctx, terminal.StartOptions{
 		Shell:           a.effectiveShell(),
-		Args:            args,
+		Args:            a.cfg.ShellArgs,
 		Dir:             dir,
 		Width:           max(1, r.W),
 		Height:          max(1, r.H),
 		ScrollbackLines: a.cfg.TerminalScrollback,
 		DefaultFG:       fg,
 		DefaultBG:       bg,
-		TargetOS:        a.workspaceOS(),
-		TargetHost:      targetHost,
 		OnDataReady: func() {
 			a.wakeTerminals()
-			select {
-			case a.updates <- func() {
-				if tab.closed || tab.session != sessionRef {
-					return
-				}
-				a.drainTerminalTab(tab)
-			}:
-			default:
-			}
 		},
 		OnExited: func(info terminal.ExitInfo) {
 			a.post(func() {
@@ -453,18 +435,7 @@ func (a *App) drainTerminalTab(tab *terminalTab) {
 	}
 	if more {
 		tab.pendingMore = true
-		// Never block the UI thread on a.updates when other producers fill the queue.
 		a.wakeTerminals()
-		sessionRef := tab.session
-		select {
-		case a.updates <- func() {
-			if tab.closed || tab.session != sessionRef {
-				return
-			}
-			a.drainTerminalTab(tab)
-		}:
-		default:
-		}
 	} else {
 		tab.pendingMore = false
 	}
@@ -609,7 +580,7 @@ func (a *App) feedTerminalTab(tab *terminalTab, data []byte) {
 		a.termOffset = offset
 		a.termScrollTop = max(0, terminalScrollbackLen(s)-offset)
 		if a.termFind != nil && a.termFind.Query != "" {
-			a.refreshTerminalFind(false)
+			a.scheduleTerminalFindRefresh()
 		}
 	} else if !isVisible {
 		tab.unreadOutput = true
@@ -1011,17 +982,50 @@ func (a *App) nextTerminal(dir int) {
 	a.showTerminal()
 }
 
+type terminalMetaSnapshot struct {
+	id   int
+	meta terminal.MetadataSnapshot
+}
+
+func (a *App) snapshotTerminalsForInspection() []terminalMetaSnapshot {
+	if len(a.terminals) == 0 {
+		return nil
+	}
+	snaps := make([]terminalMetaSnapshot, 0, len(a.terminals))
+	shell := a.effectiveShell()
+	shellName := filepath.Base(shell)
+	for _, tab := range a.terminals {
+		if tab == nil || tab.closed || tab.exited {
+			continue
+		}
+		meta := terminal.MetadataSnapshot{Shell: shellName}
+		if tab.session != nil {
+			meta = tab.session.SnapshotMetadata(shell)
+		}
+		snaps = append(snaps, terminalMetaSnapshot{id: tab.id, meta: meta})
+	}
+	return snaps
+}
+
+func inspectTerminals(snaps []terminalMetaSnapshot) map[int]terminal.Inspection {
+	inspections := make(map[int]terminal.Inspection, len(snaps))
+	for _, s := range snaps {
+		inspections[s.id] = terminal.InspectSnapshot(s.meta)
+	}
+	return inspections
+}
+
 func (a *App) refreshTerminalMetadata() {
 	if a.termInspecting || len(a.terminals) == 0 {
 		return
 	}
-	snaps := a.snapshotTerminalsForPlugin()
+	snaps := a.snapshotTerminalsForInspection()
 	if len(snaps) == 0 {
 		return
 	}
 	a.termInspecting = true
 	go func() {
-		_, inspections := inspectPluginTerminals(snaps)
+		inspections := inspectTerminals(snaps)
 		a.postQuiet(func() {
 			a.termInspecting = false
 			changed := false

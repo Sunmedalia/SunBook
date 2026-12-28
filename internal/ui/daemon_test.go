@@ -70,6 +70,8 @@ func drainUpdates(a *App, timeout time.Duration, pred func() bool) bool {
 		select {
 		case f := <-a.updates:
 			f()
+		case <-a.termWake:
+			a.drainPendingTerminals()
 		case <-time.After(10 * time.Millisecond):
 		}
 	}

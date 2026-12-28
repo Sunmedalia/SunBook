@@ -382,10 +382,9 @@ func computeEditorFindMatchesWithLimit(source, query string, caseSensitive, whol
 	}
 	if !regex && !caseSensitive && isASCIIString(query) && isASCIIString(source) {
 		lowerNeedle := strings.ToLower(query)
-		hay := []byte(source)
 		var matches []editorFindMatch
 		truncated := false
-		for pos := indexFoldASCII(hay, 0, lowerNeedle); pos >= 0 && pos <= len(hay)-len(lowerNeedle); {
+		for pos := indexFoldASCIIString(source, 0, lowerNeedle); pos >= 0 && pos <= len(source)-len(lowerNeedle); {
 			start := pos
 			end := start + len(lowerNeedle)
 			if (!wholeWord || search.WholeWord(source, start, end)) && matchInsideScopes(start, end, scopes, inSelection) {
@@ -395,7 +394,7 @@ func computeEditorFindMatchesWithLimit(source, query string, caseSensitive, whol
 				}
 				matches = append(matches, editorFindMatch{Start: start, End: end})
 			}
-			pos = indexFoldASCII(hay, start+max(1, len(lowerNeedle)), lowerNeedle)
+			pos = indexFoldASCIIString(source, start+max(1, len(lowerNeedle)), lowerNeedle)
 		}
 		return matches, truncated, nil, ""
 	}
@@ -782,7 +781,6 @@ func (a *App) findMatchInSource(b *text.Buffer, source, query string, caseSensit
 
 	if !regex && !caseSensitive && isASCIIString(query) && isASCIIString(source) {
 		lowerNeedle := strings.ToLower(query)
-		hay := []byte(source)
 		var (
 			count     int
 			firstM    editorFindMatch
@@ -792,7 +790,7 @@ func (a *App) findMatchInSource(b *text.Buffer, source, query string, caseSensit
 			lastM     editorFindMatch
 			lastIdx   = -1
 		)
-		for p := indexFoldASCII(hay, 0, lowerNeedle); p >= 0 && p <= len(hay)-len(lowerNeedle); {
+		for p := indexFoldASCIIString(source, 0, lowerNeedle); p >= 0 && p <= len(source)-len(lowerNeedle); {
 			start := p
 			end := start + len(lowerNeedle)
 			if (!wholeWord || search.WholeWord(source, start, end)) && matchInsideScopes(start, end, scopes, inSelection) {
@@ -814,7 +812,7 @@ func (a *App) findMatchInSource(b *text.Buffer, source, query string, caseSensit
 					break
 				}
 			}
-			p = indexFoldASCII(hay, start+max(1, len(lowerNeedle)), lowerNeedle)
+			p = indexFoldASCIIString(source, start+max(1, len(lowerNeedle)), lowerNeedle)
 		}
 		if chosenIdx >= 0 {
 			return chosenM, chosenIdx, true
@@ -1001,7 +999,6 @@ func (a *App) openEditorFind(replaceMode bool) {
 	a.focus = "editor"
 	a.dismissCompletion()
 	a.hoverFloat = nil
-	a.clearInlineCompletion()
 
 	ed := a.activeEditorPane()
 	paneID := 0
@@ -1961,7 +1958,7 @@ func editorFindNextWord(s string, pos int) int {
 
 func (a *App) editorFindKey(e *tcell.EventKey, name string) bool {
 	f := a.editorFind
-	if f == nil || a.modal != nil || a.terminalMenu != nil || a.pluginPopover != nil || a.comparing() {
+	if f == nil || a.modal != nil || a.terminalMenu != nil || a.comparing() {
 		return false
 	}
 	if a.focus != "editor" || f.FocusedField == findFieldNone {
@@ -2190,7 +2187,7 @@ func (a *App) editorFindKey(e *tcell.EventKey, name string) bool {
 
 func (a *App) editorFindMouse(x, y int, fresh bool, wheel int) bool {
 	f := a.editorFind
-	if f == nil || a.modal != nil || a.terminalMenu != nil || a.pluginPopover != nil || a.comparing() {
+	if f == nil || a.modal != nil || a.terminalMenu != nil || a.comparing() {
 		return false
 	}
 	if !f.Rect.contains(x, y) {
@@ -2508,8 +2505,8 @@ func (a *App) drawEditorFind() {
 		return rx
 	}
 
-	queryFocused := f.FocusedField == findFieldQuery && a.focus == "editor" && a.modal == nil && a.terminalMenu == nil && a.pluginPopover == nil
-	replaceFocused := f.FocusedField == findFieldReplace && a.focus == "editor" && a.modal == nil && a.terminalMenu == nil && a.pluginPopover == nil
+	queryFocused := f.FocusedField == findFieldQuery && a.focus == "editor" && a.modal == nil && a.terminalMenu == nil
+	replaceFocused := f.FocusedField == findFieldReplace && a.focus == "editor" && a.modal == nil && a.terminalMenu == nil
 
 	var queryRight int
 	if !narrow {

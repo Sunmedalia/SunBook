@@ -501,16 +501,17 @@ func TestParseCompletionListItemDefaultsEditRangeIgnoresInsertTextAndNullData(t 
 	if list.Items[0].TextEdit == nil || list.Items[0].TextEdit.NewText != "Println" {
 		t.Fatalf("expected itemDefaults.editRange to fall back to label 'Println' (ignoring insertText), got %+v", list.Items[0].TextEdit)
 	}
-	// Explicit "data": null must inherit itemDefaults.data and merge it into Raw.
+	// Explicit "data": null must inherit itemDefaults.data; ResolveCompletion merges it lazily into Raw.
 	if string(list.Items[0].Data) != `{"pkg": "fmt"}` {
 		t.Fatalf("expected null item data to inherit itemDefaults.data, got %q", string(list.Items[0].Data))
 	}
+	mergedRaw := mergeRawJSONField(list.Items[0].Raw, "data", list.Items[0].Data)
 	var mergedObj map[string]any
-	if err := json.Unmarshal(list.Items[0].Raw, &mergedObj); err != nil {
+	if err := json.Unmarshal(mergedRaw, &mergedObj); err != nil {
 		t.Fatalf("unmarshal merged Raw: %v", err)
 	}
 	if _, ok := mergedObj["data"].(map[string]any); !ok {
-		t.Fatalf("expected inherited data merged into Raw JSON, got %#v", mergedObj)
+		t.Fatalf("expected inherited data merged into Raw JSON on resolve, got %#v", mergedObj)
 	}
 	if list.Items[1].TextEdit == nil || list.Items[1].TextEdit.NewText != "Printf" {
 		t.Fatalf("expected textEditText 'Printf', got %+v", list.Items[1].TextEdit)

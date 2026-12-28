@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sunbook/internal/plugin"
 	"sunbook/internal/toolmgr"
 )
 
@@ -89,14 +88,6 @@ func saveSettingsMode(path string, changes map[string]any, private bool) error {
 	return os.Rename(f.Name(), path)
 }
 
-func SavePlugins(path string, preferences map[string]plugin.Preference) error {
-	return saveSettings(path, map[string]any{"plugins": preferences})
-}
-
-func SavePluginProxy(path string, enabled bool) error {
-	return saveSettings(path, map[string]any{"pluginUseGHProxy": enabled})
-}
-
 func SaveUpdateProxy(path string, enabled bool) error {
 	return saveSettings(path, map[string]any{"updateUseGHProxy": enabled})
 }
@@ -142,14 +133,6 @@ func SaveCompletionLocalFallback(path string, enabled bool) error {
 	return saveSettings(path, map[string]any{"completionLocalFallback": enabled})
 }
 
-func SaveInlineCompletion(path string, enabled bool) error {
-	return saveSettings(path, map[string]any{"inlineCompletion": enabled})
-}
-
-func SaveInlineCompletionPlugin(path, pluginID string) error {
-	return saveSettings(path, map[string]any{"inlineCompletionPlugin": pluginID})
-}
-
 func SaveInlayHints(path string, enabled bool) error {
 	return saveSettings(path, map[string]any{"inlayHints": enabled})
 }
@@ -167,10 +150,6 @@ func SaveStickyScrollMaxLines(path string, lines int) error {
 		return fmt.Errorf("stickyScrollMaxLines must be between 1 and 8")
 	}
 	return saveSettings(path, map[string]any{"stickyScrollMaxLines": lines})
-}
-
-func SaveMarkdownPreviewSyncScroll(path string, enabled bool) error {
-	return saveSettings(path, map[string]any{"markdownPreviewSyncScroll": enabled})
 }
 
 // SaveMouseCapture records whether SunBook captures the mouse. Turning it off
@@ -249,7 +228,7 @@ func SaveTrustedFolders(path string, folders []string) error {
 // trusted local folder in trustedFolders.
 func IsLocalFolderTrusted(trustedFolders []string, dir string) bool {
 	dir = strings.TrimSpace(dir)
-	if dir == "" || strings.HasPrefix(dir, "ssh://") || len(trustedFolders) == 0 {
+	if dir == "" || len(trustedFolders) == 0 {
 		return false
 	}
 	canon := func(p string) string {
@@ -265,7 +244,7 @@ func IsLocalFolderTrusted(trustedFolders []string, dir string) bool {
 	target := canon(dir)
 	for _, tf := range trustedFolders {
 		tf = strings.TrimSpace(tf)
-		if tf == "" || strings.HasPrefix(tf, "ssh://") {
+		if tf == "" {
 			continue
 		}
 		base := canon(tf)
@@ -323,62 +302,4 @@ func SaveServers(path string, servers map[string]Server) error {
 		servers = map[string]Server{}
 	}
 	return saveSettings(path, map[string]any{"servers": servers})
-}
-
-// Keep per-plugin configuration outside packages and the general config file.
-// API keys are stored as plaintext in an owner-only file, never in diagnostics.
-func PluginSettingsPath(path string) string { return path + ".plugin-settings.json" }
-
-func LoadAllPluginSettings(path string) (map[string]map[string]any, map[string]map[string]map[string]any, error) {
-	data, err := os.ReadFile(PluginSettingsPath(path))
-	if os.IsNotExist(err) {
-		return nil, nil, nil
-	}
-	if err != nil {
-		return nil, nil, fmt.Errorf("read plugin settings: %w", err)
-	}
-	var settings struct {
-		Plugins       map[string]map[string]any            `json:"plugins"`
-		HostOverrides map[string]map[string]map[string]any `json:"hostOverrides"`
-	}
-	if err := json.Unmarshal(data, &settings); err != nil {
-		return nil, nil, fmt.Errorf("invalid plugin settings file")
-	}
-	return settings.Plugins, settings.HostOverrides, nil
-}
-
-func LoadPluginSettings(path string) (map[string]map[string]any, error) {
-	plugins, _, err := LoadAllPluginSettings(path)
-	return plugins, err
-}
-
-func SavePluginSettings(path string, values map[string]map[string]any) error {
-	return saveSettingsMode(PluginSettingsPath(path), map[string]any{"plugins": values}, true)
-}
-
-func SaveAllPluginSettings(path string, values map[string]map[string]any, hostOverrides map[string]map[string]map[string]any) error {
-	cleaned := make(map[string]map[string]map[string]any)
-	for host, byPlugin := range hostOverrides {
-		if strings.TrimSpace(host) == "" || len(byPlugin) == 0 {
-			continue
-		}
-		plugMap := make(map[string]map[string]any)
-		for pluginID, fields := range byPlugin {
-			if strings.TrimSpace(pluginID) == "" || len(fields) == 0 {
-				continue
-			}
-			copied := make(map[string]any, len(fields))
-			for k, v := range fields {
-				copied[k] = v
-			}
-			plugMap[pluginID] = copied
-		}
-		if len(plugMap) > 0 {
-			cleaned[host] = plugMap
-		}
-	}
-	return saveSettingsMode(PluginSettingsPath(path), map[string]any{
-		"plugins":       values,
-		"hostOverrides": cleaned,
-	}, true)
 }

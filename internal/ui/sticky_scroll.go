@@ -346,7 +346,6 @@ func (a *App) stickyScrollMouse(p *pane, x, y int, fresh bool) bool {
 		a.setActivePane(p)
 		origin, hasOrigin := a.currentJumpLocation()
 		a.completion = nil
-		a.clearInlineCompletion()
 		targetRow := max(0, min(sr.LogicalRow, v.Doc.Buffer.LineCount()-1))
 		v.Folds.UnfoldContaining(targetRow)
 		v.Set(v.Doc.Buffer.LineStart(targetRow), false)

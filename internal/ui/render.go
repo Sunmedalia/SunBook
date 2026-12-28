@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"image/color"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,8 +28,31 @@ func (a *App) putGrapheme(x, y int, s string, style tcell.Style) {
 	a.screen.Put(x, y, s, a.workbenchStyle(style))
 }
 
+var asciiCellStrings [128]string
+
+func init() {
+	for i := 0; i < 128; i++ {
+		asciiCellStrings[i] = string(byte(i))
+	}
+}
+
 func (a *App) putCell(x, y, width int, s string, style tcell.Style) {
-	if width <= 0 {
+	if width <= 0 || len(s) == 0 {
+		return
+	}
+	ascii := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c >= 0x7f {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		limit := min(len(s), width)
+		for i := 0; i < limit; i++ {
+			a.screen.Put(x+i, y, asciiCellStrings[s[i]], style)
+		}
 		return
 	}
 	g := uniseg.NewGraphemes(s)
@@ -57,7 +81,7 @@ func (a *App) fill(r rect, style tcell.Style) {
 }
 func (a *App) layout() {
 	w, h := a.screen.Size()
-	zenEditor := a.zen && !a.comparing() && a.pluginPreview() == nil
+	zenEditor := a.zen && !a.comparing()
 	rail := 0
 	if !a.zen && w >= 40 {
 		rail = 5
@@ -82,27 +106,6 @@ func (a *App) layout() {
 	workH := max(0, h-topChrome-bottomChrome)
 	a.layoutWorkArea(rect{start, topChrome, width, workH}, h)
 
-	if p := a.pluginPreview(); p != nil {
-		ed := a.activeEditorPane()
-		host := a.editorArea
-		if ed != nil && !ed.Collapsed && ed.Rect.W > 0 && ed.Rect.H > 0 {
-			host = ed.Rect
-		}
-		topY := host.Y + 1
-		if zenEditor {
-			topY = host.Y
-		}
-		left := max(1, min(host.W-2, int(float64(host.W)*a.splitRatio)))
-		p.HostRect = host
-		p.SourceRect = rect{host.X, topY + 1, left, max(0, host.Y+host.H-(topY+1))}
-		p.Rect = rect{host.X + left + 1, topY + 2, max(0, host.W-left-1), max(0, host.Y+host.H-(topY+2))}
-		if ed != nil {
-			ed.BodyRect = p.SourceRect
-		}
-		a.rects = [2]rect{}
-		a.rects[a.active] = p.SourceRect
-	}
-
 	if sidebarFocus(a.focus) && side == 0 {
 		a.focus = a.activeEditorPaneFocus()
 	}
@@ -125,8 +128,12 @@ func (a *App) flushScreen() {
 func (a *App) draw() {
 	a.highlightDrawFrame++
 	a.beginRenderFrame()
-	a.layout()
 	w, h := a.screen.Size()
+	if !a.layoutReadyForDraw || w != a.lastLayoutW || h != a.lastLayoutH {
+		a.layout()
+		a.lastLayoutW, a.lastLayoutH = w, h
+	}
+	a.layoutReadyForDraw = false
 	if a.copySheet != nil {
 		a.drawCopySheet(w, h)
 		return
@@ -136,12 +143,11 @@ func (a *App) draw() {
 	a.resetFrameHitboxes()
 	if w < 24 || h < 7 {
 		a.terminalMenu = nil
-		a.clearPluginPopover()
 		a.put(0, 0, w, "SunBook — enlarge terminal", a.accent)
 		a.flushScreen()
 		return
 	}
-	zenEditor := a.zen && !a.comparing() && a.pluginPreview() == nil
+	zenEditor := a.zen && !a.comparing()
 	if !a.zen {
 		a.fill(rect{0, 0, w, 1}, a.chrome)
 		a.drawToolbar()
@@ -187,8 +193,6 @@ func (a *App) draw() {
 				}
 				if a.settingsTabActiveInPane(p) {
 					a.drawSettingsTab(p)
-				} else if a.pluginPreview() != nil && p.ID == a.activeEditorID {
-					a.drawPluginSplitForPane(p)
 				} else {
 					if p.HeaderRect.H > 0 {
 						a.drawPaneBreadcrumbsFor(p)
@@ -215,10 +219,6 @@ func (a *App) draw() {
 			hint = "Read-only preview · click file or tab again to edit · Ctrl+C Copy · Ctrl+F Find"
 		}
 		switch a.focus {
-		case "plugins":
-			hint = "Enter Actions · x/1-9 Run · e Enable/Disable · c Config · s Store · i Local · / Filter · Esc Editor"
-		case "pluginFilter":
-			hint = "Type to filter plugins · Enter List · Ctrl+U Clear · Esc Clear filter"
 		case "git":
 			hint = "Enter Diff/Fold · ←/→ Fold · s Stage · u Unstage · c Message · b Branches · / Filter"
 		case "gitMessage":
@@ -264,13 +264,6 @@ func (a *App) draw() {
 		if a.comparing() && (a.focus == "diff" || a.focus == "editor") {
 			hint = "Diff · ↑/↓ Scroll · n/p Change · s Stage/Unstage hunk · r Discard hunk · o Open · Esc Close"
 		}
-		if a.focus == "markdown" {
-			if p := a.pluginPreview(); p != nil && p.StaticBuffer != nil {
-				hint = "Explanation · a Refresh · v Source/Read · c Copy · g Config · Tab Editor · Esc Close"
-			} else {
-				hint = "Live preview · a Format · s Sync · v Source/Read · c Copy · Tab Editor · Esc Close"
-			}
-		}
 		if a.focus == "gitLog" {
 			hint = "Git log · ↑/↓ Select · Enter Commit · Tab Changes · Esc Editor"
 		}
@@ -295,7 +288,7 @@ func (a *App) draw() {
 		a.put(1, h-2, w-2, hint, style)
 	}
 	a.drawStatus(w, h-1)
-	if a.focus != "terminal" || a.modal != nil || a.terminalMenu != nil || a.pluginPopover != nil || a.termFind != nil || (a.termExited && !a.activeTerminalSelectMode()) || (a.termOffset > 0 && !a.activeTerminalSelectMode()) {
+	if a.focus != "terminal" || a.modal != nil || a.terminalMenu != nil || a.termFind != nil || (a.termExited && !a.activeTerminalSelectMode()) || (a.termOffset > 0 && !a.activeTerminalSelectMode()) {
 		a.setCursorStyle(tcell.CursorStyleSteadyBar)
 	}
 	a.overlays.Render(a)
@@ -484,7 +477,6 @@ func (a *App) syncEditorRenderMirror(p *pane) {
 	}
 	if g := a.legacyGroupIndex(p); g >= 0 && g < 2 {
 		a.editorRows[g] = p.EditorRows
-		a.ghostVirtual[g] = p.GhostVirtual
 	}
 }
 
@@ -512,6 +504,13 @@ func (a *App) docInsertSpaces(d *editor.Document) bool {
 	return a.cfg.InsertSpaces
 }
 
+func (a *App) editorWrapCache() *editor.WrapCache {
+	if a.wrapCache == nil {
+		a.wrapCache = editor.NewWrapCache()
+	}
+	return a.wrapCache
+}
+
 func (a *App) displayConfigForPane(p *pane, v *editor.View) editor.DisplayConfig {
 	wrapWidth := 80
 	if p != nil && v != nil && p.BodyRect.W > 0 {
@@ -531,6 +530,7 @@ func (a *App) displayConfigForPane(p *pane, v *editor.View) editor.DisplayConfig
 		Wrap:      a.cfg.WordWrap == "on",
 		Folds:     folds,
 		Inlays:    a.inlayProviderForDoc(doc),
+		WrapCache: a.editorWrapCache(),
 	}
 }
 
@@ -562,14 +562,6 @@ func (a *App) drawEditorPane(p *pane) {
 
 	head := v.Head()
 	current, currentColByte := b.Position(head)
-	var ghostSpec *editor.GhostBlockSpec
-	if ghostLines, hasGhost := a.activeGhostLinesForPane(p); hasGhost {
-		ghostSpec = &editor.GhostBlockSpec{
-			Row:       current,
-			ByteInRow: currentColByte,
-			Lines:     ghostLines,
-		}
-	}
 
 	dispCfg := editor.DisplayConfig{
 		WrapWidth: wrapWidth,
@@ -577,6 +569,7 @@ func (a *App) drawEditorPane(p *pane) {
 		Wrap:      wrap,
 		Folds:     &v.Folds,
 		Inlays:    a.inlayProviderForDoc(v.Doc),
+		WrapCache: a.editorWrapCache(),
 	}
 	rows := editor.BuildVisibleRowsInto(p.EditorRows[:0], editor.ViewportRequest{
 		Buffer:     b,
@@ -584,10 +577,8 @@ func (a *App) drawEditorPane(p *pane) {
 		TopSubRow:  v.TopSubRow,
 		Height:     r.H,
 		Config:     dispCfg,
-		Ghost:      ghostSpec,
 	})
 	p.EditorRows = rows
-	p.GhostVirtual = ghostVirtualSpan{}
 
 	hl := a.highlight[v.Doc]
 	if hl.Version != b.Version {
@@ -606,12 +597,14 @@ func (a *App) drawEditorPane(p *pane) {
 	if isActivePane {
 		blameText = a.editorInlineBlameText(v.Doc, current, gutterDiff)
 	}
-	// The bracket search is limited to 10000 steps, so a window that wide
-	// on each side gives the same answer without copying the document.
-	windowStart := max(0, head-10001)
-	matchA, matchB := matchingBrackets(b.Slice(windowStart, head+10001), head-windowStart)
-	if matchA >= 0 {
-		matchA, matchB = matchA+windowStart, matchB+windowStart
+	// Only slice the bracket search window when the cursor actually touches a bracket.
+	matchA, matchB := -1, -1
+	if (head >= 0 && head < b.Len() && isBracketByte(b.ByteAt(head))) || (head > 0 && head-1 < b.Len() && isBracketByte(b.ByteAt(head-1))) {
+		windowStart := max(0, head-10001)
+		matchA, matchB = matchingBrackets(b.Slice(windowStart, head+10001), head-windowStart)
+		if matchA >= 0 {
+			matchA, matchB = matchA+windowStart, matchB+windowStart
+		}
 	}
 
 	var visible, rowSelections []text.Selection
@@ -630,6 +623,9 @@ func (a *App) drawEditorPane(p *pane) {
 	rc := a.renderCache()
 	scope := a.activeIndentScopeForPaneWithCache(rc, p, isActivePane, multiEditor)
 	cursorX, cursorY := -1, -1
+	cachedRow := -1
+	var cachedLine string
+	var cachedLineOffset, cachedLineEnd int
 	for dy := 0; dy < r.H; dy++ {
 		y := r.Y + dy
 		if dy >= len(rows) {
@@ -637,31 +633,6 @@ func (a *App) drawEditorPane(p *pane) {
 			continue
 		}
 		dr := rows[dy]
-		if dr.Kind == editor.DisplayRowVirtualBlock {
-			if !p.GhostVirtual.Active {
-				p.GhostVirtual.Active = true
-			}
-			if p.GhostVirtual.Count == 0 {
-				p.GhostVirtual.StartDY = dy
-			}
-			p.GhostVirtual.Count++
-			p.GhostVirtual.CursorOffset = dr.BlockAnchorOff
-			a.put(r.X+gutter-1, y, 1, "┆", a.base.Foreground(a.colors.border))
-			ghostStyle := a.inlineGhostStyle(a.base)
-			col := a.drawVirtualTextRun(r, y, gutter, 0, left, textRight, tabSize, dr.BlockText, ghostStyle)
-			if dr.BlockTail != "" {
-				p.GhostVirtual.LastVirtualDY = dy
-				p.GhostVirtual.LastRowEndOffset = dr.BlockTailOffset + len(dr.BlockTail)
-				a.drawVirtualTextRun(r, y, gutter, col, left, textRight, tabSize, dr.BlockTail, a.base)
-			} else if dr.BlockTruncated > 0 {
-				rem := fmt.Sprintf(" … (+%d lines)", dr.BlockTruncated)
-				rx := r.X + gutter + col - left
-				if rx >= r.X+gutter && rx < textRight {
-					a.put(rx, y, textRight-rx, fitLabel(rem, textRight-rx), a.base.Foreground(a.colors.muted).Dim(true))
-				}
-			}
-			continue
-		}
 
 		row := dr.LogicalRow
 		lineStyle := a.base
@@ -695,9 +666,21 @@ func (a *App) drawEditorPane(p *pane) {
 			a.drawGitGutterContinuation(r.X+gutter-1, y, row, lineStyle, gutterDiff)
 		}
 
-		line := b.Line(row)
-		lineOffset := b.LineStart(row)
-		lineEnd := b.LineEnd(row)
+		var line string
+		var lineOffset, lineEnd int
+		if row == cachedRow {
+			line = cachedLine
+			lineOffset = cachedLineOffset
+			lineEnd = cachedLineEnd
+		} else {
+			line = b.Line(row)
+			lineOffset = b.LineStart(row)
+			lineEnd = b.LineEnd(row)
+			cachedRow = row
+			cachedLine = line
+			cachedLineOffset = lineOffset
+			cachedLineEnd = lineEnd
+		}
 		segOffset := lineOffset + dr.StartByte
 		segEndOffset := lineOffset + dr.EndByte
 
@@ -710,13 +693,6 @@ func (a *App) drawEditorPane(p *pane) {
 
 		hasNextBufCont := dy+1 < len(rows) && rows[dy+1].Kind == editor.DisplayRowBuffer && rows[dy+1].LogicalRow == row && rows[dy+1].Continuation
 		inCursorSeg := row == current && currentColByte >= dr.StartByte && (currentColByte < dr.EndByte || (!hasNextBufCont && currentColByte <= dr.EndByte))
-		rowHasGhost := dr.HasInlineGhost()
-		if rowHasGhost {
-			p.GhostVirtual.Active = true
-			p.GhostVirtual.CursorDY = dy
-			p.GhostVirtual.CursorOffset = head
-			p.GhostVirtual.CursorRowEndOffset = segEndOffset
-		}
 
 		col := 0
 		inLeadingWS := !dr.Continuation && dr.StartByte == 0
@@ -768,7 +744,7 @@ func (a *App) drawEditorPane(p *pane) {
 					cursorX = r.X + gutter + col - left
 					cursorY = y
 				}
-				// Draw remaining inline virtual items at lo (e.g. inline ghost text after cursor).
+				// Draw remaining inline virtual items at lo.
 				for inlayIdx < len(dr.Inlays) && dr.Inlays[inlayIdx].ByteOffset <= lo {
 					col = a.drawInlineVirtualItem(r, y, gutter, col, left, textRight, tabSize, dr.Inlays[inlayIdx], lineStyle)
 					inlayIdx++
@@ -890,7 +866,7 @@ func (a *App) drawEditorPane(p *pane) {
 			}
 		}
 
-		if inLeadingWS && !dr.GhostSplit && dr.EndByte == len(line) && !rowHasGhost {
+		if inLeadingWS && dr.EndByte == len(line) {
 			a.drawBlankIndentGuidesWithCacheTab(rc, b, row, y, r.X, gutter, left, textRight, col, tabSize, lineStyle, scope)
 		}
 
@@ -910,7 +886,7 @@ func (a *App) drawEditorPane(p *pane) {
 			}
 		}
 
-		if !dr.GhostSplit && dr.EndByte == len(line) {
+		if dr.EndByte == len(line) {
 			for _, sel := range rowSelections {
 				loSel, z := sel.Range()
 				if loSel <= lineEnd && z > lineEnd {
@@ -926,7 +902,7 @@ func (a *App) drawEditorPane(p *pane) {
 					}
 				}
 			}
-			if isActivePane && row == current && dr.FoldedLines == 0 && !rowHasGhost {
+			if isActivePane && row == current && dr.FoldedLines == 0 {
 				if !a.drawInlineDiagnostic(r, y, gutter, col, left, textRight, lineStyle, diags, row) && blameText != "" {
 					a.drawInlineBlame(r.X+gutter, r.X+gutter+col-left, textRight, y, lineStyle, blameText)
 				}
@@ -949,9 +925,6 @@ func (a *App) drawEditorPane(p *pane) {
 }
 
 func (a *App) drawInlineVirtualItem(r rect, y, gutter, col, left, textRight, tabSize int, iv editor.InlineVirtual, lineStyle tcell.Style) int {
-	if iv.Kind == editor.InlineVirtualGhost {
-		return a.drawVirtualTextRun(r, y, gutter, col, left, textRight, tabSize, iv.Text, a.inlineGhostStyle(lineStyle))
-	}
 	if iv.Kind == editor.InlineVirtualReplacePreview {
 		return a.drawVirtualTextRun(r, y, gutter, col, left, textRight, tabSize, iv.Text, a.replacePreviewStyle(lineStyle))
 	}
@@ -1141,6 +1114,14 @@ func bracketPair(c byte) (byte, int) {
 	}
 	return 0, 0
 }
+func isBracketByte(b byte) bool {
+	switch b {
+	case '(', ')', '[', ']', '{', '}':
+		return true
+	}
+	return false
+}
+
 func matchingBrackets(s string, head int) (int, int) {
 	if len(s) == 0 {
 		return -1, -1
@@ -1427,6 +1408,24 @@ func sanitizeTerminalCellContent(s string) string {
 	return s
 }
 
+func (a *App) terminalImageColor(c color.Color) tcell.Color {
+	if rgba, ok := c.(color.RGBA); ok && rgba.A == 0xff {
+		return tcell.NewRGBColor(int32(rgba.R), int32(rgba.G), int32(rgba.B))
+	}
+	if a.termColorCache == nil {
+		a.termColorCache = make(map[color.Color]tcell.Color, 64)
+	}
+	if tc, ok := a.termColorCache[c]; ok {
+		return tc
+	}
+	tc := tcell.FromImageColor(c)
+	if len(a.termColorCache) >= 2048 {
+		clear(a.termColorCache)
+	}
+	a.termColorCache[c] = tc
+	return tc
+}
+
 func (a *App) drawTerminalPane(p *pane) {
 	r := p.BodyRect
 	if r.W <= 0 || r.H <= 0 {
@@ -1465,21 +1464,60 @@ func (a *App) drawTerminalPane(p *pane) {
 	if selActive && a.copyMode {
 		selActive = a.validateCopyTerminalSelection(tab)
 	}
+	var selStart, selEnd termPos
+	if selActive {
+		selStart, selEnd = tab.selection.ordered()
+	}
 	selectMode := !tab.closed && tab.selectMode
 	var selCur termPos
 	if selectMode {
 		selCur = clampTerminalPos(sess, tab.selectCursor)
 	}
 	findActive := isActiveTerm && a.termFind != nil && len(a.termFind.Matches) > 0
+	var findMatches []termMatch
+	findCurrent := -1
+	findRowIdx := 0
+	if findActive {
+		findMatches = a.termFind.Matches
+		findCurrent = a.termFind.Current
+		firstAbsRow := sbLen - offset
+		lo, hi := 0, len(findMatches)
+		for lo < hi {
+			mid := lo + (hi-lo)/2
+			if findMatches[mid].Row < firstAbsRow {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		findRowIdx = lo
+	}
 	useTermPalette := a.usesTerminalPalette()
 	matchBg := mix(a.base.GetBackground(), a.colors.warning, 28)
 	activeMatchStyle := a.base.Background(a.colors.warning).Foreground(a.colors.onAccent)
 	selectCursorStyle := a.base.Background(a.accent.GetForeground()).Foreground(a.colors.onAccent).Bold(true)
 
+	var prevUVStyle uv.Style
+	prevTcellStyle := a.base
+	prevHasStyle := false
+
 	for y := 0; y < r.H; y++ {
 		absRow := sbLen - offset + y
 		inSB := absRow < sbLen
 		scrRow := absRow - sbLen
+		rowSelActive := selActive && absRow >= selStart.Row && absRow <= selEnd.Row
+		rowMatchStart, rowMatchEnd := 0, 0
+		if findActive {
+			for findRowIdx < len(findMatches) && findMatches[findRowIdx].Row < absRow {
+				findRowIdx++
+			}
+			rowMatchStart = findRowIdx
+			rowMatchEnd = rowMatchStart
+			for rowMatchEnd < len(findMatches) && findMatches[rowMatchEnd].Row == absRow {
+				rowMatchEnd++
+			}
+		}
+		rowMatchCursor := rowMatchStart
 		for x := 0; x < contentW; x++ {
 			var cell *uv.Cell
 			if inSB {
@@ -1487,11 +1525,26 @@ func (a *App) drawTerminalPane(p *pane) {
 			} else {
 				cell = vt.CellAt(x, scrRow)
 			}
-			isSel := selActive && (tab.selection.contains(absRow, x) || (cell != nil && cell.Width > 1 && tab.selection.contains(absRow, x+cell.Width-1)))
+			isSel := rowSelActive && (tab.selection.contains(absRow, x) || (cell != nil && cell.Width > 1 && tab.selection.contains(absRow, x+cell.Width-1)))
 			isSelCur := selectMode && absRow == selCur.Row && (x == selCur.Col || (cell != nil && cell.Width > 1 && selCur.Col > x && selCur.Col < x+cell.Width))
 			isMatch, isCurMatch := false, false
-			if findActive {
-				isMatch, isCurMatch = a.terminalFindHighlightAt(absRow, x)
+			if rowMatchStart < rowMatchEnd {
+				for rowMatchCursor < rowMatchEnd && findMatches[rowMatchCursor].EndCol < x {
+					rowMatchCursor++
+				}
+				for mi := rowMatchCursor; mi < rowMatchEnd; mi++ {
+					m := findMatches[mi]
+					if m.StartCol > x {
+						break
+					}
+					if x <= m.EndCol {
+						isMatch = true
+						if mi == findCurrent {
+							isCurMatch = true
+							break
+						}
+					}
+				}
 			}
 			if cell == nil {
 				if !isSel && !isMatch && !isSelCur {
@@ -1540,40 +1593,48 @@ func (a *App) drawTerminalPane(p *pane) {
 			} else {
 				content = sanitizeTerminalCellContent(content)
 			}
-			style := a.base
-			if cell.Style.Fg != nil {
-				style = style.Foreground(tcell.FromImageColor(cell.Style.Fg))
-			}
-			if cell.Style.Bg != nil {
-				style = style.Background(tcell.FromImageColor(cell.Style.Bg))
-			}
-			attrs := cell.Style.Attrs
-			if attrs != 0 {
-				if attrs&uv.AttrBold != 0 {
-					style = style.Bold(true)
+			var style tcell.Style
+			if prevHasStyle && cell.Style == prevUVStyle {
+				style = prevTcellStyle
+			} else {
+				style = a.base
+				if cell.Style.Fg != nil {
+					style = style.Foreground(a.terminalImageColor(cell.Style.Fg))
 				}
-				if attrs&uv.AttrFaint != 0 {
-					style = style.Dim(true)
+				if cell.Style.Bg != nil {
+					style = style.Background(a.terminalImageColor(cell.Style.Bg))
 				}
-				if attrs&uv.AttrItalic != 0 {
-					style = style.Italic(true)
+				attrs := cell.Style.Attrs
+				if attrs != 0 {
+					if attrs&uv.AttrBold != 0 {
+						style = style.Bold(true)
+					}
+					if attrs&uv.AttrFaint != 0 {
+						style = style.Dim(true)
+					}
+					if attrs&uv.AttrItalic != 0 {
+						style = style.Italic(true)
+					}
+					if attrs&(uv.AttrBlink|uv.AttrRapidBlink) != 0 {
+						style = style.Blink(true)
+					}
+					if attrs&uv.AttrReverse != 0 {
+						style = style.Reverse(true)
+					}
+					if attrs&uv.AttrStrikethrough != 0 {
+						style = style.StrikeThrough(true)
+					}
 				}
-				if attrs&(uv.AttrBlink|uv.AttrRapidBlink) != 0 {
-					style = style.Blink(true)
+				if ul := mapTerminalUnderline(cell.Style.Underline); ul != tcell.UnderlineStyleNone {
+					if cell.Style.UnderlineColor != nil {
+						style = style.Underline(ul, a.terminalImageColor(cell.Style.UnderlineColor))
+					} else {
+						style = style.Underline(ul)
+					}
 				}
-				if attrs&uv.AttrReverse != 0 {
-					style = style.Reverse(true)
-				}
-				if attrs&uv.AttrStrikethrough != 0 {
-					style = style.StrikeThrough(true)
-				}
-			}
-			if ul := mapTerminalUnderline(cell.Style.Underline); ul != tcell.UnderlineStyleNone {
-				if cell.Style.UnderlineColor != nil {
-					style = style.Underline(ul, tcell.FromImageColor(cell.Style.UnderlineColor))
-				} else {
-					style = style.Underline(ul)
-				}
+				prevUVStyle = cell.Style
+				prevTcellStyle = style
+				prevHasStyle = true
 			}
 			if cell.Link.URL != "" {
 				style = style.Url(cell.Link.URL)

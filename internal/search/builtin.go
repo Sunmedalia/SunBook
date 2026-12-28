@@ -760,6 +760,13 @@ func scanFileWithCache(ctx context.Context, filename string, pattern *regexp.Reg
 	return scanFile(ctx, filename, pattern, prefilter, whole, emit)
 }
 
+var searchFileBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 64*1024)
+		return &b
+	},
+}
+
 func scanBytes(ctx context.Context, filename string, data []byte, pattern *regexp.Regexp, prefilter prefilterFunc, whole bool, emit func(Hit) bool) error {
 	if len(data) == 0 {
 		return nil
@@ -789,17 +796,20 @@ func scanBytes(ctx context.Context, filename string, data []byte, pattern *regex
 		if bytes.IndexByte(rawLine, 0) >= 0 {
 			return nil
 		}
-		if !utf8.Valid(rawLine) {
-			line++
-			continue
-		}
-		source := string(rawLine)
-		for _, match := range pattern.FindAllStringIndex(source, -1) {
-			if whole && !WholeWord(source, match[0], match[1]) {
+		matches := pattern.FindAllIndex(rawLine, -1)
+		if len(matches) > 0 {
+			if !utf8.Valid(rawLine) {
+				line++
 				continue
 			}
-			if !emit(Hit{Path: filename, Text: source, Line: line, Column: match[0], End: match[1]}) {
-				return nil
+			source := string(rawLine)
+			for _, match := range matches {
+				if whole && !WholeWord(source, match[0], match[1]) {
+					continue
+				}
+				if !emit(Hit{Path: filename, Text: source, Line: line, Column: match[0], End: match[1]}) {
+					return nil
+				}
 			}
 		}
 		line++
@@ -813,22 +823,61 @@ func scanFile(ctx context.Context, filename string, pattern *regexp.Regexp, pref
 		return err
 	}
 	defer file.Close()
-	var reader *bufio.Reader
-	if st, err := file.Stat(); err == nil && prefilter != nil && st.Size() <= wholeFileLimit {
-		data, err := io.ReadAll(file)
-		if err != nil {
-			return err
-		}
-		if bytes.IndexByte(data[:min(len(data), 8192)], 0) >= 0 || !prefilter(data) {
+	if st, err := file.Stat(); err == nil && st.Size() <= wholeFileLimit {
+		size := int(st.Size())
+		if size == 0 {
 			return nil
 		}
-		reader = bufio.NewReader(bytes.NewReader(data))
-	} else {
-		reader = bufio.NewReader(file)
-		prefix, _ := reader.Peek(8192)
-		if bytes.IndexByte(prefix, 0) >= 0 {
-			return nil
+		bufPtr := searchFileBufPool.Get().(*[]byte)
+		buf := *bufPtr
+		// Reserve size+1 so a single Read detects exact EOF without extra syscalls
+		// while still handling files that grew slightly after Stat.
+		if cap(buf) < size+1 {
+			buf = make([]byte, 0, size+1)
 		}
+		buf = buf[:0]
+		for {
+			if len(buf) == cap(buf) {
+				if len(buf) >= wholeFileLimit {
+					// File grew beyond wholeFileLimit while reading; fall back to streaming.
+					if cap(buf) <= 2*1024*1024 {
+						*bufPtr = buf[:0]
+						searchFileBufPool.Put(bufPtr)
+					}
+					if _, seekErr := file.Seek(0, io.SeekStart); seekErr != nil {
+						return seekErr
+					}
+					goto streamFile
+				}
+				grown := make([]byte, len(buf), min(wholeFileLimit+1, cap(buf)*2))
+				copy(grown, buf)
+				buf = grown
+			}
+			n, rerr := file.Read(buf[len(buf):cap(buf)])
+			buf = buf[:len(buf)+n]
+			if rerr == io.EOF {
+				break
+			}
+			if rerr != nil {
+				if cap(buf) <= 2*1024*1024 {
+					*bufPtr = buf[:0]
+					searchFileBufPool.Put(bufPtr)
+				}
+				return rerr
+			}
+		}
+		scanErr := scanBytes(ctx, filename, buf, pattern, prefilter, whole, emit)
+		if cap(buf) <= 2*1024*1024 {
+			*bufPtr = buf[:0]
+			searchFileBufPool.Put(bufPtr)
+		}
+		return scanErr
+	}
+streamFile:
+	reader := bufio.NewReader(file)
+	prefix, _ := reader.Peek(8192)
+	if bytes.IndexByte(prefix, 0) >= 0 {
+		return nil
 	}
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 4096), 4*1024*1024)
@@ -837,20 +886,24 @@ func scanFile(ctx context.Context, filename string, pattern *regexp.Regexp, pref
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		source := scanner.Text()
-		if strings.ContainsRune(source, '\x00') {
+		rawLine := scanner.Bytes()
+		if bytes.IndexByte(rawLine, 0) >= 0 {
 			return nil
 		}
-		if !utf8.ValidString(source) {
-			line++
-			continue
-		}
-		for _, match := range pattern.FindAllStringIndex(source, -1) {
-			if whole && !WholeWord(source, match[0], match[1]) {
+		matches := pattern.FindAllIndex(rawLine, -1)
+		if len(matches) > 0 {
+			if !utf8.Valid(rawLine) {
+				line++
 				continue
 			}
-			if !emit(Hit{Path: filename, Text: source, Line: line, Column: match[0], End: match[1]}) {
-				return nil
+			source := string(rawLine)
+			for _, match := range matches {
+				if whole && !WholeWord(source, match[0], match[1]) {
+					continue
+				}
+				if !emit(Hit{Path: filename, Text: source, Line: line, Column: match[0], End: match[1]}) {
+					return nil
+				}
 			}
 		}
 		line++

@@ -16,8 +16,7 @@ func settingsGlobalCommandAllowed(id string) bool {
 		"view.nextTab", "view.previousTab", "view.mouseCapture", "view.copyMode", "view.copySheet",
 		"view.split", "view.splitRight", "view.splitDown", "view.closePane", "view.other",
 		"view.focusLeft", "view.focusRight", "view.focusUp", "view.focusDown", "view.paneMaximize",
-		"activity.explorer", "activity.search", "activity.git", "activity.plugins", "activity.remote",
-		"plugins.manage", "plugins.store":
+		"activity.explorer", "activity.search", "activity.git":
 		return true
 	}
 	return false

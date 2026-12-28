@@ -59,9 +59,11 @@ func RunSpawnHelper(args []string) error {
 	return nil
 }
 
-// SpawnAndWait launches a detached sunbook daemon process via an intermediate
-// helper (double-exec) so the daemon is reparented to PID 1 with Setsid=true,
-// and waits on an anonymous startup pipe (child fd 3) until READY or error.
+// SpawnAndWait launches a detached sunbook daemon process directly with
+// Setsid=true (single exec, avoiding an intermediate Go process launch) and
+// waits on an anonymous startup pipe (child fd 3) until READY or error.
+// A background waiter reaps the child if it exits before the client does;
+// when the client detaches and exits first, PID 1 adopts the daemon.
 func SpawnAndWait(exe string, args []string, timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = 8 * time.Second
@@ -79,18 +81,25 @@ func SpawnAndWait(exe string, args []string, timeout time.Duration) error {
 	}
 	defer devNull.Close()
 
-	fullArgs := append([]string{SpawnHelperArg, "--daemon-ready-fd=3"}, args...)
+	fullArgs := append([]string{"--daemon-ready-fd=3"}, args...)
 	cmd := exec.Command(exe, fullArgs...)
 	cmd.Stdin = devNull
 	cmd.Stdout = devNull
 	cmd.Stderr = devNull
 	cmd.ExtraFiles = []*os.File{w}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 
 	if err := cmd.Start(); err != nil {
 		_ = w.Close()
 		return err
 	}
 	_ = w.Close()
+
+	// Reap the daemon if it exits while this client is still running so it
+	// never sits as a zombie; if this client exits first, PID 1 adopts it.
+	go func() {
+		_ = cmd.Wait()
+	}()
 
 	type result struct {
 		line string
@@ -102,10 +111,6 @@ func SpawnAndWait(exe string, args []string, timeout time.Duration) error {
 		line, err := reader.ReadString('\n')
 		ch <- result{line: strings.TrimSpace(line), err: err}
 	}()
-
-	// Reap the short-lived intermediate helper immediately so the daemon
-	// grandchild is adopted by PID 1 and never turns into a zombie under us.
-	_ = cmd.Wait()
 
 	select {
 	case res := <-ch:

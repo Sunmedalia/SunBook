@@ -16,7 +16,6 @@ import (
 	"sunbook/internal/config"
 	gitservice "sunbook/internal/git"
 	"sunbook/internal/lsp"
-	"sunbook/internal/plugin"
 	"sunbook/internal/terminal"
 )
 
@@ -362,7 +361,7 @@ func TestCopySheetAutoOpenModesAndAllCopyModeSurfaces(t *testing.T) {
 		}
 	})
 
-	t.Run("unconfirmed mode auto-opens on unconfirmed web SSH across all 5 surfaces", func(t *testing.T) {
+	t.Run("unconfirmed mode auto-opens on unconfirmed web SSH across all 4 surfaces", func(t *testing.T) {
 		setHeadlessWebSSHEnv(t)
 		a, _ := newWebSSHTestApp(t, "xterm-256color", "\x1b[?1;2c")
 		disableSystemClipboardOnWindows(a)
@@ -396,31 +395,7 @@ func TestCopySheetAutoOpenModesAndAllCopyModeSurfaces(t *testing.T) {
 		}
 		a.key(tcell.NewEventKey(tcell.KeyRune, "b", tcell.ModNone))
 
-		// 3. Preview
-		doc := a.view().Doc
-		a.openPluginSplit(&pluginOutcome{
-			doc:     doc,
-			buffer:  doc.Buffer,
-			version: doc.Buffer.Version,
-			result: plugin.Result{
-				Title:   "Preview",
-				Preview: &plugin.Preview{Kind: "markdown", Mode: "static", Text: "preview_surface_copy\n"},
-			},
-		})
-		a.draw()
-		waitUpdates(t, a, func() bool { return a.pluginPreview() != nil && len(a.pluginPreview().Rendered) > 0 })
-		a.draw()
-		prevCR := a.previewContentRect(a.pluginPreview())
-		a.clickTime = time.Time{}
-		dragMouse(a, prevCR.X, prevCR.Y, prevCR.X+len("preview_surface_copy")-1, prevCR.Y)
-		waitUpdates(t, a, func() bool { return len(a.clipboardJobs) == 0 && a.copySheet != nil })
-		if a.copySheet.Raw != "preview_surface_copy" || a.copySheet.Source != "Preview" {
-			t.Fatalf("Preview Copy Sheet = %+v", a.copySheet)
-		}
-		a.key(tcell.NewEventKey(tcell.KeyRune, "b", tcell.ModNone))
-		a.closePluginSplit()
-
-		// 4. Git Diff (Old & New)
+		// 3. Git Diff (Old & New)
 		pair := gitservice.Comparison{
 			Path:     "diff.go",
 			OldLabel: "HEAD",

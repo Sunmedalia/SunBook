@@ -72,9 +72,7 @@ func previewReadOnlyCommand(id string) bool {
 		"edit.undo", "edit.redo", "edit.cut", "edit.paste",
 		"edit.comment", "edit.indent", "edit.outdent", "edit.moveUp", "edit.moveDown",
 		"search.replace",
-		"language.complete", "language.codeAction", "language.rename", "language.format",
-		"inlineCompletion.trigger", "inlineCompletion.accept", "inlineCompletion.acceptWord",
-		"plugins.reviewEdits":
+		"language.complete", "language.codeAction", "language.rename", "language.format":
 		return true
 	}
 	return false

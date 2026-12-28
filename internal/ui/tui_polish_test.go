@@ -538,13 +538,13 @@ func TestStatusBarDiagnosticBadgesAndSelectionStats(t *testing.T) {
 
 func TestZenModeToggleRestoresChromeAndPreservesInvariants(t *testing.T) {
 	a, _ := testApp(t)
-	// Verify hard invariants: file.new first in commands, Settings 0..5 intact.
+	// Verify hard invariants: file.new first in commands, Settings 0..4 intact.
 	if len(a.commands) == 0 || a.commands[0].ID != "file.new" {
 		t.Fatalf("first command must remain file.new, got %+v", a.commands[0])
 	}
 	a.settings()
-	if !a.settingsTabActive() || len(a.settingsTab.AllEntries) < 6 || a.settingsTab.AllEntries[0].Label != "Theme…" || a.settingsTab.AllEntries[5].Label != "Word Wrap…" {
-		t.Fatalf("Settings tab indices 0..5 altered: %+v", a.settingsTab)
+	if !a.settingsTabActive() || len(a.settingsTab.AllEntries) < 5 || a.settingsTab.AllEntries[0].Label != "Theme…" || a.settingsTab.AllEntries[3].Label != "Word Wrap…" {
+		t.Fatalf("Settings tab indices 0..4 altered: %+v", a.settingsTab)
 	}
 	a.closeSettingsTab()
 

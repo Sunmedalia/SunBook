@@ -36,7 +36,7 @@ import (
 const (
 	// DefaultRepoURL is the canonical GitHub repository hosting SunBook releases.
 	DefaultRepoURL = "https://github.com/Sunmedalia/SunBook"
-	// GHProxyPrefix matches the proxy prefix used by Plugin Store and Remote-SSH.
+	// GHProxyPrefix is the optional GitHub mirror prefix used when gh-proxy is enabled.
 	GHProxyPrefix = "https://gh-proxy.com/"
 
 	maxChecksumBytes       = 1 << 20   // 1 MiB

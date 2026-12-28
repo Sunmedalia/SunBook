@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	stdpath "path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -64,7 +63,6 @@ func (a *App) formatDocument(d *editor.Document) {
 	}
 
 	ws := a.workspace()
-	isRemote := ws.Target().IsRemote
 	vars := config.FormatterTemplateVars{
 		File:          d.Path,
 		FileDir:       a.pathDir(d.Path),
@@ -86,10 +84,6 @@ func (a *App) formatDocument(d *editor.Document) {
 		}
 		if !fc.UsesStdin() {
 			a.notify(fmt.Sprintf("Formatter %s: only stdin formatters are supported", id))
-			return
-		}
-		if isRemote && (strings.HasPrefix(fc.Command, "./") || strings.HasPrefix(fc.Command, "../")) {
-			a.notify(fmt.Sprintf("Formatter %s: relative command is not supported on Remote-SSH", id))
 			return
 		}
 		args := config.ExpandFormatterArgs(fc.Args, vars)
@@ -223,35 +217,25 @@ func formatterConditionMatched(ctx context.Context, ws workspace.Backend, root, 
 	statCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
-	remotePOSIX := usesRemotePOSIXTarget(ws.Target())
-	pathClean := filepath.Clean
-	pathDir := filepath.Dir
-	pathJoin := func(elem ...string) string { return filepath.Join(elem...) }
-	if remotePOSIX {
-		pathClean = stdpath.Clean
-		pathDir = stdpath.Dir
-		pathJoin = stdpath.Join
-	}
-
-	cleanRoot := pathClean(root)
+	cleanRoot := filepath.Clean(root)
 	dir := cleanRoot
 	if filePath != "" {
-		candidate := pathClean(pathDir(filePath))
-		if isSubPathOrEqualFor(cleanRoot, candidate, remotePOSIX) {
+		candidate := filepath.Clean(filepath.Dir(filePath))
+		if isSubPathOrEqual(cleanRoot, candidate) {
 			dir = candidate
 		}
 	}
 	for depth := 0; depth < 32; depth++ {
 		for _, marker := range markers {
-			target := pathJoin(dir, marker)
+			target := filepath.Join(dir, marker)
 			if _, err := ws.Stat(statCtx, target); err == nil {
 				return true
 			}
 		}
-		if dir == cleanRoot || !isSubPathOrEqualFor(cleanRoot, dir, remotePOSIX) {
+		if dir == cleanRoot || !isSubPathOrEqual(cleanRoot, dir) {
 			break
 		}
-		parent := pathDir(dir)
+		parent := filepath.Dir(dir)
 		if parent == dir {
 			break
 		}
@@ -260,26 +244,15 @@ func formatterConditionMatched(ctx context.Context, ws workspace.Backend, root, 
 	return false
 }
 
-func isSubPathOrEqualFor(base, target string, remotePOSIX bool) bool {
+func isSubPathOrEqual(base, target string) bool {
 	if base == "" || target == "" {
 		return false
 	}
-	var (
-		rel string
-		err error
-	)
-	if remotePOSIX {
-		rel, err = posixRel(base, target)
-	} else {
-		rel, err = filepath.Rel(base, target)
-	}
+	rel, err := filepath.Rel(base, target)
 	if err != nil {
 		return false
 	}
 	sep := string(filepath.Separator)
-	if remotePOSIX {
-		sep = "/"
-	}
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+sep))
 }
 

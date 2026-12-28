@@ -21,14 +21,10 @@ type gitEntry struct {
 }
 
 func sidebarFocus(f string) bool {
-	return f == "plugins" || f == "pluginFilter" || f == "remote" || f == "remoteFilter" || f == "tree" || f == "filter" || f == "searchInput" || f == "search" || f == "searchInclude" || f == "searchExclude" || f == "git" || f == "gitMessage" || f == "gitFilter" || f == "gitLog"
+	return f == "tree" || f == "filter" || f == "searchInput" || f == "search" || f == "searchInclude" || f == "searchExclude" || f == "git" || f == "gitMessage" || f == "gitFilter" || f == "gitLog"
 }
 func (a *App) focusSidebar() {
 	switch a.sidebarView {
-	case "Plugins":
-		a.focus = "plugins"
-	case "Remote":
-		a.focus = "remote"
 	case "Search":
 		a.focus = "searchInput"
 		a.search.cursor = len(a.search.query)
@@ -43,12 +39,6 @@ func (a *App) showSidebar(view string) {
 	a.sidebarView = view
 	a.dismissCompletion()
 	a.focusSidebar()
-	if view == "Plugins" {
-		a.refreshPlugins()
-	}
-	if view == "Remote" {
-		a.reloadSSHHosts()
-	}
 	if view == "Git" {
 		a.refreshGit()
 	}
@@ -69,10 +59,6 @@ func (a *App) toggleSidebarView(view string) {
 func (a *App) drawSidebar() {
 	a.fill(a.sideRect, a.chrome)
 	switch a.sidebarView {
-	case "Plugins":
-		a.drawPlugins()
-	case "Remote":
-		a.drawRemoteSidebar()
 	case "Search":
 		a.drawSearchSidebar()
 	case "Git":
@@ -120,76 +106,6 @@ func revealList(top *int, rows []sidebarRow, selected, height int) {
 func (a *App) sidebarMouse(e *tcell.EventMouse, fresh bool, wheel int) {
 	x, y := e.Position()
 	switch a.sidebarView {
-	case "Remote":
-		a.remoteMouse(x, y, wheel, fresh)
-		return
-	case "Plugins":
-		a.pluginCommandHover = ""
-		if fresh && a.pluginFilterRect.contains(x, y) {
-			a.focus = "pluginFilter"
-			offset := text.Snap(a.pluginFilter, min(a.pluginFilterOffset, len(a.pluginFilter)))
-			a.pluginFilterOffset = offset
-			a.pluginFilterCursor = offset + text.Offset(a.pluginFilter[offset:], max(0, x-a.pluginFilterRect.X), a.cfg.TabSize)
-			return
-		}
-		if hb, ok := a.hitboxes.HitTop(x, y, func(h Hitbox) bool { return h.Kind == hitPluginCommand }); ok {
-			a.pluginCommandHover = hb.ID + "/" + hb.SubID
-			a.hoverHint = hb.Hint + " · click to run command"
-			if fresh {
-				a.focus = "plugins"
-				a.runPluginCommand(hb.ID, hb.SubID)
-			}
-			return
-		}
-		if wheel != 0 && a.pluginListRect.contains(x, y) {
-			visible := a.visiblePlugins()
-			if len(visible) > 0 {
-				slots := max(1, a.pluginListSlots)
-				maxTop := max(0, len(visible)-slots)
-				step := 1
-				if wheel < 0 {
-					step = -1
-				}
-				a.pluginTop = max(0, min(a.pluginTop+step, maxTop))
-				selPos := 0
-				for i, idx := range visible {
-					if idx == a.pluginSelected {
-						selPos = i
-						break
-					}
-				}
-				if selPos < a.pluginTop {
-					a.pluginSelected = visible[a.pluginTop]
-				} else if selPos >= a.pluginTop+slots {
-					a.pluginSelected = visible[min(len(visible)-1, a.pluginTop+slots-1)]
-				}
-			}
-		}
-		if fresh {
-			a.focus = "plugins"
-		}
-		if hit, ok := a.hitboxes.HitTop(x, y, func(h Hitbox) bool { return h.Kind == hitSidebarRow }); ok {
-			if hit.Index < len(a.pluginStatuses) {
-				status := a.pluginStatuses[hit.Index]
-				a.hoverHint = status.Entry.Manifest.Name + " " + status.Entry.Manifest.Version + " · " + string(status.State)
-				if status.Error != "" {
-					a.hoverHint += " · " + status.Error
-				} else if hit.Index == a.pluginSelected {
-					a.hoverHint += " · click again or Enter for all actions"
-				} else {
-					a.hoverHint += " · click to select · Enter for actions"
-				}
-			}
-			if !fresh {
-				return
-			}
-			wasSelected := a.pluginSelected == hit.Index
-			a.pluginSelected = hit.Index
-			if wasSelected {
-				a.pluginDetails()
-			}
-			return
-		}
 	case "Search":
 		if a.searchOptionsMouse(x, y, fresh) {
 			return

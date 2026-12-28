@@ -113,12 +113,7 @@ func (a *App) openGitFile() {
 	if entry, ok := a.selectedGitEntry(); ok {
 		rel := a.git.Files[entry.File].Path
 		root := a.git.Root
-		var path string
-		if a.usesRemotePOSIXPaths() {
-			path = a.pathJoin(root, rel)
-		} else {
-			path = filepath.Join(filepath.FromSlash(root), filepath.FromSlash(rel))
-		}
+		path := filepath.Join(filepath.FromSlash(root), filepath.FromSlash(rel))
 		if _, e := a.workspace().Stat(a.ctx, path); e != nil {
 			a.showError(e)
 			return

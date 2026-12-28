@@ -10,7 +10,6 @@ macOS, Linux, and Windows (x86-64). 中文、Emoji 与组合字符按字素编�
 go build -o sunbook ./cmd/sunbook
 ./sunbook .                              # workspace
 ./sunbook path/to/file.go                # file, with its parent as the workspace
-./sunbook --remote ssh://devbox/srv/app  # Remote-SSH workspace (auto-deploys server)
 ./sunbook --doctor                       # external dependency report; no TUI required
 ```
 
@@ -20,9 +19,9 @@ editing. Use a UTF-8 terminal with mouse reporting and truecolor support.
 
 ## Editor
 
-- VS Code style activity bar with compact Explorer, Search, Source Control, and
-  Plugins icons. Icons highlight on hover and selection; hover shows the panel
-  name and shortcut. Both `activityIcons` and `fileIcons` default to `"auto"` so
+- VS Code style activity bar with compact Explorer, Search, and Source Control
+  icons. Icons highlight on hover and selection; hover shows the panel name and
+  shortcut. Both `activityIcons` and `fileIcons` default to `"auto"` so
   SunBook adapts to your terminal without missing-glyph tofu boxes: terminals
   with built-in Nerd Font symbols (Ghostty, WezTerm, Warp, Rio) automatically use
   Nerd Font, standard macOS/Windows terminals fall back to BMP Unicode buttons
@@ -32,7 +31,7 @@ editing. Use a UTF-8 terminal with mouse reporting and truecolor support.
   `sunbook --doctor`, or switch interactively in **Settings** with a live
   side-by-side preview and terminal glyph check.
   The bottom-left **Settings** gear opens theme, file icons, button/sidebar icons,
-  plugin settings, word wrap, and font display preferences. In narrow windows use **Preferences: Settings…** in F1.
+  word wrap, and font display preferences. In narrow windows use **Preferences: Settings…** in F1.
   Each opens a persistent left sidebar; clicking the active activity hides it.
   Ctrl+B hides/restores the sidebar while the activity bar stays visible.
   Each editor pane has its own independent tab bar and breadcrumb header.
@@ -238,7 +237,7 @@ enter pane-bounded Select Mode: drag/double-click/triple-click with the mouse
 **Copy** to copy and exit (Esc or `q` cancels). You can also run **Terminal:
 Copy Visible Output** to copy the current terminal viewport in one step, and
 child OSC 52 clipboard writes are forwarded automatically (including over
-Remote-SSH and daemon sessions). Use the header **Find**
+daemon sessions). Use the header **Find**
 button (**Terminal: Find in Output…**) to search screen and scrollback output,
 and Alt+Click / Ctrl+Click a `file:line:col` path in terminal output to open it
 directly in the editor.
@@ -247,7 +246,7 @@ SunBook keeps mouse reporting enabled so every other TUI element (toolbar, activ
 sidebar, tabs, pane buttons, split dividers, scrollbars, and dialogs) remains clickable,
 while dragging, double-clicking, or triple-clicking inside any content box (editor code
 area excluding gutter/scrollbar, terminal output bypassing child mouse reporting,
-Markdown/plugin preview, Git Diff old/new panes, or Problems) strictly clamps selection
+Git Diff old/new panes, or Problems) strictly clamps selection
 inside that box and automatically copies to the clipboard on mouse release while keeping
 the highlight visible (Ctrl+C, right-click, or Enter re-copy; Alt+M, Esc, or clicking
 the status bar `COPY MODE` badge exits).
@@ -335,8 +334,9 @@ without that file are not compatible with this TypeScript server setup.
 Go uses gopls. Python uses Pyright for intelligence and declarative Ruff
 formatting by default (falling back to LSP formatting when `ruff` is not
 installed). JS/JSX and TS/TSX use typescript-language-server with TypeScript.
+Rust uses `rust-analyzer`, C/C++ uses `clangd`, and Java uses `jdtls`.
 Multiple language servers can collaborate on the same file (configured via
-`servers` or declarative LSP plugins with optional `extensions`, `fileNames`,
+`servers` with optional `extensions`, `fileNames`,
 `priority`, `exclusive`, and `disabledCapabilities`): diagnostics are tracked
 per server without overwriting each other, hover/completion/definition/references/code
 actions aggregate across capable servers, and single-owner actions (formatting,
@@ -424,7 +424,7 @@ Keys section above.
 
 ## Background daemon sessions
 
-By default on macOS and Linux, SunBook runs each project workspace in a per-directory background daemon so open tabs, unsaved drafts, embedded terminal shells, language servers, and plugins can survive closing the terminal:
+By default on macOS and Linux, SunBook runs each project workspace in a per-directory background daemon so open tabs, unsaved drafts, embedded terminal shells, and language servers can survive closing the terminal:
 
 - Press **Ctrl+Q** to open **Exit SunBook** with three options:
   1. **Keep in background** (default): detaches the current terminal and returns you to your shell while keeping all open buffers, running terminals, and LSP servers alive.
@@ -452,9 +452,9 @@ Use the same `--config` path to manage daemons started with a custom config.
 
 ## Online updates (GitHub Releases)
 
-SunBook can check and apply updates directly from GitHub Releases (`Sunmedalia/SunBook`) using the same security model as the Plugin Store:
+SunBook can check and apply updates directly from GitHub Releases (`Sunmedalia/SunBook`):
 
-- **TUI**: open **⚙ Settings → Check for Updates…** or `F1 → SunBook: Check for Updates…`. The two-pane dialog shows your current version, latest release, platform asset, active network route, SHA-256 digest, and release notes. Press `Ctrl+D` to update, `Ctrl+G` to toggle `gh-proxy.com` (persisted as `updateUseGHProxy`, which inherits `pluginUseGHProxy` when unset), and `Ctrl+R` to refresh.
+- **TUI**: open **⚙ Settings → Check for Updates…** or `F1 → SunBook: Check for Updates…`. The two-pane dialog shows your current version, latest release, platform asset, active network route, SHA-256 digest, and release notes. Press `Ctrl+D` to update, `Ctrl+G` to toggle `gh-proxy.com` (persisted as `updateUseGHProxy`), and `Ctrl+R` to refresh.
 - **CLI**:
 
 ```sh
@@ -472,49 +472,6 @@ sunbook --update --force                # reinstall matching release (e.g. switc
   3. *Key retirement or emergency revocation*: once `K1` is retired (or immediately upon compromise), clear `coSignPublicKeyHex` and remove `SUNBOOK_RELEASE_COSIGN_KEY`. Any older client that remained offline past `K1`'s retirement—or across an emergency revocation—will refuse the `K2`-only signature; upgrade it manually by downloading the matching `sunbook_<ver>_<os>_<arch>.tar.gz` and `SHA256SUMS` directly from `https://github.com/Sunmedalia/SunBook/releases/latest`, verifying `sha256sum --check SHA256SUMS` (or `shasum -a 256 -c SHA256SUMS`), and replacing the installed `sunbook` binary.
 - **Daemon restart guidance**: replacing the binary on disk is atomic and safe while daemons are running. After updating, TUI and CLI (`--stop-daemons`) filter candidates to older versions only and refuse to stop any daemon with an attached client, running terminal(s), or unsaved edits (verified atomically on the daemon event loop before committing shutdown).
 
-## Remote-SSH workspaces
-
-Open **Remote** (Ctrl+Shift+R), choose **Remote-SSH: Connect to Host…** from F1,
-or use an SSH URL:
-
-```sh
-sunbook ssh://devbox/srv/app
-sunbook --remote ssh://alice@example.org:2222/home/alice/app
-```
-
-SunBook uses the local OpenSSH client and your `~/.ssh/config`, including host
-aliases, identity files, and jump hosts. The app can prompt for credentials and
-host-key confirmation. Editing and rendering run locally. File operations,
-workspace search, Git, language servers, and integrated shells run on the remote
-host, using the tools installed there.
-
-SunBook installs or reuses a compatible server under
-`~/.sunbook-server/bin/<build-id>/sunbook` on macOS or Linux (AMD64 or ARM64).
-Use **Remote-SSH: Server Download Strategy…** to configure deployment:
-
-| Strategy | Deployment when the remote server binary is missing |
-| --- | --- |
-| `auto` (default) | Try a verified release download on the remote host, then prepare and upload a binary from the client if needed. |
-| `local` | Prepare and upload the binary from the client. |
-| `remote` | Require the remote host to download and verify the release. |
-| `off` | Require a compatible binary to be present on the remote host. |
-
-For offline deployment, set `ssh.localServerBinary` to a compatible local
-binary. A development checkout can also cross-build with Go when
-`ssh.allowDevCrossBuild` is enabled. For connection issues use
-**Remote-SSH: Show Connection Log** or **Remote-SSH: Reconnect**.
-
-Plugins continue to run inside the client's local sandbox while integrating
-seamlessly with the connected SSH host: **System Monitor** (`system.metrics`)
-displays live CPU, memory, and disk usage from the remote SSH server;
-**Configure…** supports per-SSH-host settings overrides (`Scope: SSH <host>`)
-for remote LSP binary paths, mount paths, and AI endpoints; **Check Language
-Server…** probes binaries on the remote host's `PATH` and surfaces remote LSP
-stderr; **Send to Terminal** detects remote AI agents using process inspection
-plus OSC title fallback; and **AI Complete** / **AI Explain** provide an opt-in
-`use-ssh-network` setting (`yes` / `no`, default `no`) to route requests through
-the SSH server's network (such as Ollama running on the remote host).
-
 ## Configuration
 
 Defaults work without a config file. `--doctor` prints the default path:
@@ -523,8 +480,8 @@ Defaults work without a config file. `--doctor` prints the default path:
 - Linux: `$XDG_CONFIG_HOME/SunBook/config.json` or `~/.config/SunBook/config.json`
 
 See [config.example.json](../config.example.json), or pass `--config path.json`
-before the positional path. Configuration merges with defaults. The `servers`
-keys are `go`, `python`, and `typescript`. Keybindings map lowercase key names
+before the positional path. Configuration merges with defaults. Built-in `servers`
+keys are `go`, `python`, `typescript`, `rust`, `clangd`, and `java`. Keybindings map lowercase key names
 to command IDs; set an ID to `""` to disable a binding. The modifier order is
 `ctrl+alt+shift+key`; chords use a space, such as `ctrl+k ctrl+o`.
 
@@ -561,7 +518,7 @@ choices directly from F1.
 
 Optional fields (including Multi-LSP server options and declarative external
 formatters — formatters run without a shell over stdin/stdout only in trusted,
-writable workspaces, locally or over Remote-SSH):
+writable workspaces):
 
 ```json
 {
@@ -623,13 +580,13 @@ writable workspaces, locally or over Remote-SSH):
 
 ### Layered Tool & Language Server Resolution
 
-SunBook resolves language servers, formatters (`ruff`), and CLI tools (`rg`, `git`, `ssh`) through a unified 6-tier pipeline on both local and Remote-SSH hosts:
+SunBook resolves language servers, formatters (`ruff`), and CLI tools (`rg`, `git`) through a unified 6-tier pipeline:
 
-1. **Explicit overrides**: `servers.<lang>.command`, `tools.<name>`, plugin `command` settings, or per-host `ssh.hosts.<alias>.{servers,tools}`.
+1. **Explicit overrides**: `servers.<lang>.command` or `tools.<name>`.
 2. **Trusted project environments** (dev tools/LSPs only, never in Read-Only/untrusted folders): `pythonPath` sibling directory, `$VIRTUAL_ENV/bin`, `$CONDA_PREFIX/bin`, `.venv/bin`, `venv/bin`, and `node_modules/.bin`.
-3. **Extra search directories**: `ssh.hosts.<alias>.extraPaths`, `ssh.extraPaths`, and global `extraPaths` (with `~` expansion).
+3. **Extra search directories**: global `extraPaths` (with `~` expansion).
 4. **Active `$PATH`** (including live `PATH` / `VIRTUAL_ENV` / `CONDA_PREFIX` forwarded when attaching to a local background daemon).
-5. **SunBook Managed Tools**: isolated directory next to `config.json` (`<configDir>/tools/bin` locally, `~/.sunbook-server/tools/bin` on Remote-SSH).
+5. **SunBook Managed Tools**: isolated directory next to `config.json` (`<configDir>/tools/bin`).
 6. **Lazy toolchain probe**: login shell (`toolProbeShell`: `"login"`, `"interactive"`, or `"off"`) plus well-known toolchain directories (`uv`/`pipx`, `pyenv`, `conda`, `mise`, `asdf`, `nvm`, `fnm`, `pnpm`, `bun`, `volta`, `go`, `cargo`, `homebrew`, and optional Neovim Mason when `toolDetectMason` is enabled).
 
 Open **F1 → Tools: Manage Language Servers & Tools…** (or **Settings → Tools & Language Servers…**) to inspect which tier resolved each tool, configure `extraPaths`, toggle/customize install catalog recipes, or install missing tools into SunBook's isolated managed directory without modifying your system `$PATH`. Run `sunbook --doctor` for a full layered report from the command line.
@@ -654,13 +611,12 @@ a local protocol fixture. Core tests cover randomized piece-table operations,
 Unicode and UTF-16 positions, undo/redo, disk conflicts, encoding/permission
 preservation, mouse hit testing, split synchronization, modal save decisions,
 Git operations in temporary repositories, and shell ANSI/resize/interrupt.
-CI runs tests, vet, plugin handshake checks, and release archive verification across
+CI runs tests, vet, and release archive verification across
 Linux, macOS, and Windows (including race detection and PTY smoke tests on Unix).
 
 Code is divided into `text` (AVL piece tree/extmarks/history), `editor`
 (documents/views/display map), `syntax` (incremental Tree-sitter/Chroma),
 `ui` (event loop/rendering/commands), `daemon` (per-project background sessions on Unix),
-`remote` (Remote-SSH client/server/mux/askpass), `plugin` (API v1/Landlock/Seatbelt/Win32 Job Objects),
 `search`, `lsp`, `git`, `terminal` (Unix PTY & Windows ConPTY), `clipboard` (macOS/Wayland/X11/Win32), and `config`.
 The UI event loop owns mutable editor state. Workers post immutable, version-checked results.
 On Windows (Windows 10 1809+ / Windows 11, Windows Terminal recommended), SunBook runs in
@@ -674,23 +630,6 @@ Click the branch name in Source Control or the status bar, or run **Git: Manage 
 
 Switching and merging offer **Save all and continue** when editor buffers are modified. Cancelling keeps the branch and all unsaved buffers. Git decides whether saved working-tree changes can be carried across; SunBook never automatically stashes or discards them. Operations check that HEAD has not changed since the branch picker was loaded. Merge conflicts remain in the working tree and Source Control. Reopen Branches to **Abort current merge…**, which explicitly confirms discarding the merge resolution. Use the terminal for fetch/pull/push or other network operations.
 
-## Local process plugins
-
-Open the puzzle activity or **Plugins: Manage Installed Plugins**. **Install…** copies a local folder into `plugins/<id>/` alongside the active configuration file; the new plugin remains disabled until its manifest and editor permissions are reviewed. Use Enter for actions, `i` to install, `r` to refresh, and Esc to return to the editor. Settings also includes Plugins.
-
-Enable a trusted plugin to contribute F1 commands; disable it to stop its process and remove those commands. Text edits are previewed, version-checked, applied atomically to the active buffer, and undone in one step. Plugin output is shown in a scrollable result view. The status bar and sidebar show readiness, restart attempts and quarantine states. Ordinary command errors do not crash an extension; crashes, timeouts and protocol errors trigger bounded automatic restarts. **Restart plugin** clears a quarantine circuit. The host monitors health and installed package contents every 30 seconds; changing code or the manifest requires reapproval. The approval dialog shows platform protection; Ctrl+↑/↓ scrolls its details and ←/→ pans long permission lines on narrow screens.
-
-API v1 uses JSON-RPC over newline-delimited stdio and keeps plugins out of the editor process. On macOS, a required OS sandbox limits filesystem access and denies networking by default; declaring `network` explicitly allows it after review. A sandbox failure never falls back to unrestricted execution. On Linux, kernels with Landlock LSM (≥ 5.13; ABI v4+ adds TCP restriction and ABI v6+ adds IPC scoping) enforce unprivileged kernel sandboxing, while older kernels report process-only isolation explicitly in the review modal. Both platforms filter inherited environment variables and use a disposable private HOME/TMPDIR, removed on shutdown/restart. See [Plugin development and release rules](plugins.md), the [manifest schema](plugins/manifest-v1.schema.json), the zero-dependency [Go SDK](../sdk/go) and native Go plugins under `plugins/`, or the [Python SDK](../sdk/python/sunbook_plugin.py) and reference examples under `examples/`.
-
-```sh
-make build-plugins
-sunbook --check-plugin /absolute/path/to/dist/plugins/text-tools
-```
-
-This check starts local plugin code and verifies initialization and ping without running contributed commands. Official native Go plugins require no external Python/Node runtime; third-party script plugins continue to work when their interpreter is installed. **Plugins → Store…** (`F1 → Plugins: Browse Store…`) supports both Catalog Schema v2 (per-platform native binaries via `platforms`) and legacy Schema v1 catalogs, with SHA-256 verified installation, optional `gh-proxy` acceleration, and SemVer-checked safe one-click updates (with atomic swap, rollback on failure, preserved `.plugin-settings.json`, and mandatory re-approval before enabling) for the official plugins (`ai-complete`, `ai-explain`, `markdown-tools`, `send-to-terminal`, `system-monitor`, and `text-tools`). Release archives contain only the standalone `sunbook` binary; official native Go plugin sources live under `plugins/` with the Go SDK under `sdk/go`.
-
-The installable **Markdown Tools** example adds **Format Markdown in Split Preview**. Run it from F1 to open a live reading pane immediately to the right of the original file, without adding a tab. Keep editing, pasting, saving and undoing in the left editor; unsaved Markdown renders in the background after a roughly 100 ms pause. Click **Format** (or F1 → **Plugins: Format / Refresh Preview**) to explicitly format the current source with one-step undo, then Ctrl+S to save. Formatting never replaces edits made while the plugin is running. **Source/Read** switches the right pane to the current Markdown source; **Close** removes it. With focus in the right pane, `a` / Ctrl+Enter formats, `v` toggles, Tab returns to editing, and Esc closes. Drag the divider to resize; panes scroll independently. Switching files hides the preview until you return to its source. Existing editor groups are preserved. Code, HTML blocks and front matter are preserved by the formatter; the terminal reading view does not execute HTML or load images. See the [plugin README](../examples/markdown-tools) for formatting rules and limitations.
-
 ## AI Coding Agents & ADE Mode
 
-Native AI Coding Agents (Built-in Harness + ACP v1 client), Multi-Lane ADE Mode, and Multi-File Agent Diff Review have been extracted into the standalone sister project **[SunADE](https://github.com/Sunmedalia/SunADE)** so SunBook stays focused as a fast, lightweight terminal code editor and plugin ecosystem.
+Native AI Coding Agents (Built-in Harness + ACP v1 client), Multi-Lane ADE Mode, and Multi-File Agent Diff Review have been extracted into the standalone sister project **[SunADE](https://github.com/Sunmedalia/SunADE)** so SunBook stays focused as a fast, lightweight local terminal code editor.

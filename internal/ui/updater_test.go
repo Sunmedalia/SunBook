@@ -85,22 +85,18 @@ func TestAppUpdaterSettingsEntryAndTwoPaneModal(t *testing.T) {
 		}),
 	}
 
-	// Open Settings tab and verify Check for Updates entry is appended after PR #40's
-	// Markdown Preview Sync Scroll while keeping indices 0..5 intact.
+	// Open Settings tab and verify Check for Updates entry is at the end while
+	// keeping top Appearance/Editor indices intact.
 	a.settings()
 	if !a.settingsTabActive() {
 		t.Fatal("failed to open Settings tab")
 	}
-	if a.settingsTab.AllEntries[0].Label != "Theme…" || a.settingsTab.AllEntries[5].Label != "Word Wrap…" {
-		t.Fatalf("Settings 0..5 altered: %+v", a.settingsTab.AllEntries)
+	if a.settingsTab.AllEntries[0].Label != "Theme…" || a.settingsTab.AllEntries[3].Label != "Word Wrap…" {
+		t.Fatalf("Settings 0..3 altered: %+v", a.settingsTab.AllEntries)
 	}
 	last := a.settingsTab.AllEntries[len(a.settingsTab.AllEntries)-1]
 	if last.Label != "Check for Updates…" {
 		t.Fatalf("expected Check for Updates… at end of Settings, got %q", last.Label)
-	}
-	prev := a.settingsTab.AllEntries[len(a.settingsTab.AllEntries)-2]
-	if prev.Label != "Markdown Preview Sync Scroll" {
-		t.Fatalf("expected Markdown Preview Sync Scroll immediately before Check for Updates…, got %q", prev.Label)
 	}
 	last.OnOpen()
 
@@ -216,9 +212,6 @@ func TestAppUpdaterUntrustedProxyBlocksInstallAndSignedProxySucceeds(t *testing.
 	}
 	if cfgLoaded.UpdateUseGHProxy == nil || !*cfgLoaded.UpdateUseGHProxy || !cfgLoaded.EffectiveUpdateUseGHProxy() {
 		t.Fatalf("updateUseGHProxy not persisted: %+v", cfgLoaded.UpdateUseGHProxy)
-	}
-	if cfgLoaded.PluginUseGHProxy {
-		t.Fatal("toggling update proxy should not mutate pluginUseGHProxy")
 	}
 	mu.Lock()
 	snapshotURLs := append([]string(nil), seenURLs...)

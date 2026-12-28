@@ -165,8 +165,6 @@ func TestPreviewPageIsReadOnlyUntilReclicked(t *testing.T) {
 		"edit.comment", "edit.indent", "edit.outdent", "edit.moveUp", "edit.moveDown",
 		"search.replace",
 		"language.complete", "language.codeAction", "language.rename", "language.format",
-		"inlineCompletion.trigger", "inlineCompletion.accept", "inlineCompletion.acceptWord",
-		"plugins.reviewEdits",
 	} {
 		a.message = ""
 		a.execute(cmd)
@@ -736,21 +734,6 @@ func TestPreviewSplitInactiveGroupStillBlocksAsyncWrites(t *testing.T) {
 			lsp.URI(docB.Path): {{Range: lsp.Range{}, NewText: "mutated"}},
 		}},
 	})
-	// Plugin edit review / split apply targeting docB must be blocked.
-	out := &pluginOutcome{
-		name:    "TestPlugin",
-		doc:     docB,
-		buffer:  docB.Buffer,
-		version: docB.Buffer.Version,
-		edits:   []text.Edit{{Start: 0, End: 0, Text: "mutated"}},
-	}
-	a.openPluginEditReview(out)
-	if a.modal != nil {
-		t.Fatal("openPluginEditReview opened modal for inactive read-only preview")
-	}
-	a.markdownPreview = &pluginSplitPreview{Outcome: out}
-	a.applyPluginSplit()
-	a.markdownPreview = nil
 
 	if docB.Buffer.String() != origB || docB.Dirty() || a.preview != docB {
 		t.Fatalf("inactive split preview was modified or unlocked: content=%q dirty=%v preview=%v", docB.Buffer.String(), docB.Dirty(), a.preview == docB)

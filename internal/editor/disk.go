@@ -161,18 +161,29 @@ func (LocalFileStore) SaveData(path string, content []byte, expectedHash [32]byt
 	if st, e := os.Lstat(path); e == nil && !st.Mode().IsRegular() {
 		return DiskState{}, errors.New("save target is no longer a regular file; reopen the target")
 	}
-	diskChanged := func() bool {
+	var preWriteState DiskState
+	var hasPreWrite bool
+	if !force {
 		state, err := InspectDisk(path, DiskState{}, true)
 		if err != nil {
-			return existed
+			if existed {
+				return DiskState{}, ErrConflict
+			}
+		} else {
+			if !existed || state.Hash != expectedHash {
+				return DiskState{}, ErrConflict
+			}
+			preWriteState = state
+			hasPreWrite = true
 		}
-		return !existed || state.Hash != expectedHash
-	}
-	if !force && diskChanged() {
-		return DiskState{}, ErrConflict
 	}
 	mode := os.FileMode(0644)
-	if st, err := os.Stat(path); err == nil {
+	if hasPreWrite && preWriteState.info != nil {
+		mode = preWriteState.info.Mode().Perm()
+		if mode&0222 == 0 {
+			return DiskState{}, errors.New("file is read-only")
+		}
+	} else if st, err := os.Stat(path); err == nil {
 		mode = st.Mode().Perm()
 		if mode&0222 == 0 {
 			return DiskState{}, errors.New("file is read-only")
@@ -197,8 +208,19 @@ func (LocalFileStore) SaveData(path string, content []byte, expectedHash [32]byt
 	if err != nil {
 		return DiskState{}, err
 	}
-	if !force && diskChanged() {
-		return DiskState{}, ErrConflict
+	if !force {
+		if hasPreWrite {
+			// Fast metadata check: only re-hash if the target file's stat metadata
+			// actually changed while we wrote the temporary file.
+			state, err := InspectDisk(path, preWriteState, false)
+			if err != nil || state.Hash != expectedHash {
+				return DiskState{}, ErrConflict
+			}
+		} else {
+			if _, err := os.Stat(path); err == nil {
+				return DiskState{}, ErrConflict
+			}
+		}
 	}
 	if err = renameAtomic(name, path); err != nil {
 		return DiskState{}, err

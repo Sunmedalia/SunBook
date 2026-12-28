@@ -160,27 +160,36 @@ func (a *App) runHighlight(d *editor.Document) {
 		treeDoc := st.doc
 		st.doc = nil
 		a.highlightRunning[d] = true
-		var s string
+		var snap *text.Buffer
 		if !queryOnly {
-			s = buf.String()
+			snap = buf.Snapshot()
 		}
+		bufLen := buf.Len()
+		// For large files (> 64 KiB), compute folds & completion symbols on initial
+		// full parse and throttle re-extraction during rapid incremental typing.
+		largeFile := bufLen > 64*1024
+		wantFolds := !queryOnly && (!largeFile || full || treeDoc == nil || len(st.folds) == 0)
+		wantSymbols := !queryOnly && (!largeFile || full || treeDoc == nil || len(st.symbols) == 0 || time.Since(st.symbolsAt) >= 800*time.Millisecond)
 		go func() {
 			var doc *syntax.Document
 			var folds []syntax.FoldRange
 			var symbols []syntax.CompletionSymbol
 			if queryOnly {
 				doc = treeDoc
-			} else if full || treeDoc == nil {
-				if treeDoc != nil {
-					treeDoc.Close()
-				}
-				doc = syntax.Open(path, []byte(s))
 			} else {
-				if !treeDoc.Update(edits, []byte(s)) {
-					treeDoc.Close()
-					doc = syntax.Open(path, []byte(s))
+				srcBytes := snap.Bytes()
+				if full || treeDoc == nil {
+					if treeDoc != nil {
+						treeDoc.Close()
+					}
+					doc = syntax.OpenOwned(path, srcBytes)
 				} else {
-					doc = treeDoc
+					if !treeDoc.UpdateOwned(edits, srcBytes) {
+						treeDoc.Close()
+						doc = syntax.OpenOwned(path, srcBytes)
+					} else {
+						doc = treeDoc
+					}
 				}
 			}
 			var rawSpans []syntax.Span
@@ -188,8 +197,10 @@ func (a *App) runHighlight(d *editor.Document) {
 				for _, r := range ranges {
 					rawSpans = append(rawSpans, doc.HighlightRange(r.Start, r.End)...)
 				}
-				if !queryOnly {
+				if wantFolds {
 					folds = doc.FoldRanges()
+				}
+				if wantSymbols {
 					symbols = doc.CompletionSymbols()
 				}
 			}
@@ -207,8 +218,14 @@ func (a *App) runHighlight(d *editor.Document) {
 				if !queryOnly {
 					st.docVersion = version
 					st.docBuffer = buf
-					st.folds = folds
-					st.symbols = symbols
+					if wantFolds {
+						st.folds = folds
+						st.foldsVersion = version
+					}
+					if wantSymbols {
+						st.symbols = symbols
+						st.symbolsAt = time.Now()
+					}
 					st.parseCount++
 				}
 				if themeSeq != a.themeSeq {
@@ -249,9 +266,32 @@ func (a *App) runHighlight(d *editor.Document) {
 		return
 	}
 	a.highlightRunning[d] = true
-	s := buf.String()
+	snap := buf.Snapshot()
+	bufLen := buf.Len()
+	chromaRanges := a.highlightViewportRanges(d)
 	go func() {
-		spans := syntaxSpansWithFont(path, s, bg, syntaxName, font)
+		var spans []tokenSpan
+		var covered []syntax.ByteRange
+		if bufLen > 64*1024 && len(chromaRanges) > 0 {
+			winStart, winEnd := byteRangesBounds(chromaRanges)
+			winStart = max(0, min(winStart, bufLen))
+			winEnd = max(winStart, min(winEnd, bufLen))
+			if winEnd > winStart {
+				sub := snap.Slice(winStart, winEnd)
+				spans = syntaxSpansWithFont(path, sub, bg, syntaxName, font)
+				for i := range spans {
+					spans[i].Start += winStart
+					spans[i].End += winStart
+				}
+				covered = []syntax.ByteRange{{Start: winStart, End: winEnd}}
+			}
+		} else {
+			s := snap.String()
+			spans = syntaxSpansWithFont(path, s, bg, syntaxName, font)
+			if len(s) > 0 {
+				covered = []syntax.ByteRange{{Start: 0, End: len(s)}}
+			}
+		}
 		a.post(func() {
 			delete(a.highlightRunning, d)
 			if themeSeq != a.themeSeq {
@@ -263,16 +303,13 @@ func (a *App) runHighlight(d *editor.Document) {
 			if d.Buffer != buf || d.Buffer.Version != version || d.Path != path {
 				return
 			}
-			var fullRanges []syntax.ByteRange
-			if len(s) > 0 {
-				fullRanges = []syntax.ByteRange{{Start: 0, End: len(s)}}
-			}
+			rangeStart, rangeEnd := byteRangesBounds(covered)
 			a.highlight[d] = highlights{
 				Version: version,
 				Spans:   spans,
-				Start:   0,
-				End:     len(s),
-				Ranges:  fullRanges,
+				Start:   rangeStart,
+				End:     rangeEnd,
+				Ranges:  covered,
 			}
 		})
 	}()
@@ -295,10 +332,6 @@ func (a *App) startLanguageServerForDoc(d *editor.Document, rl resolvedLanguage)
 	}
 	key, lang := rl.ServerKey, rl.LanguageID
 	a.ensureLSPStateMaps()
-	if rl.ResolveErr != nil {
-		a.serverErrors[key] = rl.ResolveErr.Error()
-		return
-	}
 	if c := a.clients[key]; c != nil {
 		if existing := a.docBindingForKey(d, key); existing == nil || existing.Client != c {
 			c.OpenBuffer(d.Path, lang, d.Buffer)
@@ -312,13 +345,6 @@ func (a *App) startLanguageServerForDoc(d *editor.Document, rl resolvedLanguage)
 		return
 	}
 	if a.starting[key] || a.serverErrors[key] != "" {
-		return
-	}
-	ws := a.workspace()
-	if rl.IsPluginRelativeCmd && ws.Target().IsRemote {
-		a.clientConfigs[key] = rl.ConfigDigest
-		a.serverErrors[key] = "Plugin-bundled relative LSP command is not supported on Remote-SSH; configure a remote binary path in Plugin Settings"
-		a.notify("LSP: " + a.serverErrors[key])
 		return
 	}
 	server := rl.Server
@@ -355,6 +381,7 @@ func (a *App) startLanguageServerForDoc(d *editor.Document, rl resolvedLanguage)
 	a.startCancels[key] = startCancel
 	a.startDones[key] = startDone
 	root := a.root
+	ws := a.ws
 	seq := a.languageSeq
 	keySeq := a.languageKeySeq[key]
 	execOpts := a.currentToolExecOptions()

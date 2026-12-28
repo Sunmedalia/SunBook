@@ -5,10 +5,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
-	"sunbook/internal/plugin"
 	"sunbook/internal/terminal"
 	"sunbook/internal/toolmgr"
 	"sunbook/internal/toolpath"
@@ -216,55 +217,46 @@ type Theme struct {
 	Syntax     string `json:"syntax,omitempty"`
 }
 type Config struct {
-	PluginUseGHProxy           bool                                 `json:"pluginUseGHProxy,omitempty"`
-	UpdateUseGHProxy           *bool                                `json:"updateUseGHProxy,omitempty"`
-	PluginCatalogURL           string                               `json:"pluginCatalogURL,omitempty"`
-	Plugins                    map[string]plugin.Preference         `json:"plugins,omitempty"`
-	PluginSettings             map[string]map[string]any            `json:"-"`
-	HostPluginSettings         map[string]map[string]map[string]any `json:"-"`
-	FilePath                   string                               `json:"-"`
-	ActivityIcons              string                               `json:"activityIcons"`
-	FileIcons                  string                               `json:"fileIcons"`
-	FontDisplay                string                               `json:"fontDisplay,omitempty"`
-	WordWrap                   string                               `json:"wordWrap,omitempty"`
-	AutoPairs                  bool                                 `json:"autoPairs"`
-	RestoreSession             bool                                 `json:"restoreSession"`
-	MouseCapture               bool                                 `json:"mouseCapture"`
-	CopyModeNativeSheet        string                               `json:"copyModeNativeSheet,omitempty"`
-	CompactUI                  bool                                 `json:"compactUI"`
-	CompletionAutoTrigger      *bool                                `json:"completionAutoTrigger,omitempty"`
-	CompletionLocalFallback    *bool                                `json:"completionLocalFallback,omitempty"`
-	InlineCompletion           *bool                                `json:"inlineCompletion,omitempty"`
-	InlineCompletionDebounceMs int                                  `json:"inlineCompletionDebounceMs,omitempty"`
-	InlineCompletionExclude    []string                             `json:"inlineCompletionExclude,omitempty"`
-	InlineCompletionPlugin     string                               `json:"inlineCompletionPlugin,omitempty"`
-	InlayHints                 *bool                                `json:"inlayHints,omitempty"`
-	OverviewRuler              *bool                                `json:"overviewRuler,omitempty"`
-	StickyScroll               *bool                                `json:"stickyScroll,omitempty"`
-	StickyScrollMaxLines       int                                  `json:"stickyScrollMaxLines,omitempty"`
-	MarkdownPreviewSyncScroll  *bool                                `json:"markdownPreviewSyncScroll,omitempty"`
-	TrustedFolders             []string                             `json:"trustedFolders,omitempty"`
-	TabSize                    int                                  `json:"tabSize"`
-	InsertSpaces               bool                                 `json:"insertSpaces"`
-	Shell                      string                               `json:"shell"`
-	ShellArgs                  []string                             `json:"shellArgs,omitempty"`
-	TerminalScrollback         int                                  `json:"terminalScrollback,omitempty"`
-	PythonPath                 string                               `json:"pythonPath"`
-	ExtraPaths                 []string                             `json:"extraPaths,omitempty"`
-	Tools                      map[string]string                    `json:"tools,omitempty"`
-	ToolsUseGHProxy            *bool                                `json:"toolsUseGHProxy,omitempty"`
-	ToolProbeShell             string                               `json:"toolProbeShell,omitempty"`  // "" | "login" | "interactive" | "off"
-	ToolDetectMason            *bool                                `json:"toolDetectMason,omitempty"` // default true
-	ToolCatalogDisableBuiltin  bool                                 `json:"toolCatalogDisableBuiltin,omitempty"`
-	ToolRecipes                map[string]toolmgr.RecipeConfig      `json:"toolRecipes,omitempty"`
-	Theme                      Theme                                `json:"theme"`
-	Keybindings                map[string]string                    `json:"keybindings"`
-	Servers                    map[string]Server                    `json:"servers"`
+	UpdateUseGHProxy          *bool                           `json:"updateUseGHProxy,omitempty"`
+	FilePath                  string                          `json:"-"`
+	ActivityIcons             string                          `json:"activityIcons"`
+	FileIcons                 string                          `json:"fileIcons"`
+	FontDisplay               string                          `json:"fontDisplay,omitempty"`
+	WordWrap                  string                          `json:"wordWrap,omitempty"`
+	AutoPairs                 bool                            `json:"autoPairs"`
+	RestoreSession            bool                            `json:"restoreSession"`
+	MouseCapture              bool                            `json:"mouseCapture"`
+	CopyModeNativeSheet       string                          `json:"copyModeNativeSheet,omitempty"`
+	CompactUI                 bool                            `json:"compactUI"`
+	CompletionAutoTrigger     *bool                           `json:"completionAutoTrigger,omitempty"`
+	CompletionLocalFallback   *bool                           `json:"completionLocalFallback,omitempty"`
+	InlayHints                *bool                           `json:"inlayHints,omitempty"`
+	OverviewRuler             *bool                           `json:"overviewRuler,omitempty"`
+	StickyScroll              *bool                           `json:"stickyScroll,omitempty"`
+	StickyScrollMaxLines      int                             `json:"stickyScrollMaxLines,omitempty"`
+	TrustedFolders            []string                        `json:"trustedFolders,omitempty"`
+	TabSize                   int                             `json:"tabSize"`
+	InsertSpaces              bool                            `json:"insertSpaces"`
+	Shell                     string                          `json:"shell"`
+	ShellArgs                 []string                        `json:"shellArgs,omitempty"`
+	TerminalScrollback        int                             `json:"terminalScrollback,omitempty"`
+	PythonPath                string                          `json:"pythonPath"`
+	ExtraPaths                []string                        `json:"extraPaths,omitempty"`
+	Tools                     map[string]string               `json:"tools,omitempty"`
+	ToolsUseGHProxy           *bool                           `json:"toolsUseGHProxy,omitempty"`
+	ToolProbeShell            string                          `json:"toolProbeShell,omitempty"`  // "" | "login" | "interactive" | "off"
+	ToolDetectMason           *bool                           `json:"toolDetectMason,omitempty"` // default true
+	ToolCatalogDisableBuiltin bool                            `json:"toolCatalogDisableBuiltin,omitempty"`
+	ToolRecipes               map[string]toolmgr.RecipeConfig `json:"toolRecipes,omitempty"`
+	Theme                     Theme                           `json:"theme"`
+	Keybindings               map[string]string               `json:"keybindings"`
+	Servers                   map[string]Server               `json:"servers"`
 	// LoadWarnings collects non-fatal problems found while loading config so callers can surface them.
-	LoadWarnings []string                   `json:"-"`
-	Formatters   map[string]FormatterConfig `json:"formatters,omitempty"`
-	FormatByLang map[string]FormatRule      `json:"formatByLanguage,omitempty"`
-	SSH          SSHConfig                  `json:"ssh,omitempty"`
+	LoadWarnings   []string                   `json:"-"`
+	LoadedFileInfo os.FileInfo                `json:"-"`
+	LoadedMissing  bool                       `json:"-"`
+	Formatters     map[string]FormatterConfig `json:"formatters,omitempty"`
+	FormatByLang   map[string]FormatRule      `json:"formatByLanguage,omitempty"`
 }
 
 func Default() Config {
@@ -280,7 +272,39 @@ func Default() Config {
 			},
 		},
 		"typescript": {Command: "typescript-language-server", Args: []string{"--stdio"}},
-	}, Formatters: DefaultFormatters(), FormatByLang: DefaultFormatByLang(), SSH: defaultSSHConfig()}
+		"rust": {
+			Command:        "rust-analyzer",
+			Extensions:     []string{".rs"},
+			LanguageID:     "rust",
+			CommentPrefix:  "//",
+			InitTimeoutSec: 30,
+		},
+		"clangd": {
+			Command:    "clangd",
+			Args:       []string{"--background-index"},
+			Extensions: []string{".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx"},
+			LanguageIDs: map[string]string{
+				".c":   "c",
+				".h":   "c",
+				".cpp": "cpp",
+				".cc":  "cpp",
+				".cxx": "cpp",
+				".hpp": "cpp",
+				".hh":  "cpp",
+				".hxx": "cpp",
+			},
+			CommentPrefix:  "//",
+			InitTimeoutSec: 20,
+		},
+		"java": {
+			Command:        "jdtls",
+			Args:           []string{"-data", "${cacheDir}"},
+			Extensions:     []string{".java"},
+			LanguageID:     "java",
+			CommentPrefix:  "//",
+			InitTimeoutSec: 60,
+		},
+	}, Formatters: DefaultFormatters(), FormatByLang: DefaultFormatByLang()}
 }
 func Path() string {
 	dir, err := os.UserConfigDir()
@@ -292,26 +316,29 @@ func Path() string {
 func Load(path string) (Config, error) {
 	c := Default()
 	c.FilePath, _ = filepath.Abs(path)
-	values, hostValues, err := LoadAllPluginSettings(c.FilePath)
-	if err != nil {
-		return c, err
-	}
-	c.PluginSettings = values
-	c.HostPluginSettings = hostValues
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if os.IsNotExist(err) {
+		c.LoadedMissing = true
 		return c, nil
 	}
 	if err != nil {
 		return c, err
 	}
+	fi, _ := f.Stat()
+	data, err := io.ReadAll(f)
+	_ = f.Close()
+	if err != nil {
+		return c, err
+	}
+	c.LoadedFileInfo = fi
+	// Snapshot default maps once before json.Unmarshal so overrides can be
+	// merged without rebuilding Default() / DefaultFormatters() multiple times.
+	defaults := maps.Clone(c.Servers)
+	defaultFormatters := maps.Clone(c.Formatters)
+	defaultFormatByLang := maps.Clone(c.FormatByLang)
 	if err = json.Unmarshal(data, &c); err != nil {
 		return c, fmt.Errorf("config: %w", err)
 	}
-	// JSON replaces map values, so merge server and formatter overrides with their defaults.
-	defaults := Default().Servers
-	defaultFormatters := DefaultFormatters()
-	defaultFormatByLang := DefaultFormatByLang()
 	var partial struct {
 		Servers      map[string]json.RawMessage `json:"servers"`
 		Formatters   map[string]json.RawMessage `json:"formatters"`
@@ -355,24 +382,22 @@ func Load(path string) (Config, error) {
 		}
 		c.Servers[key] = server
 	}
-	mergedFormatters := DefaultFormatters()
 	for key, raw := range partial.Formatters {
 		fc := defaultFormatters[key]
 		if err = json.Unmarshal(raw, &fc); err != nil {
 			return c, err
 		}
-		mergedFormatters[key] = fc
+		defaultFormatters[key] = fc
 	}
-	c.Formatters = mergedFormatters
-	mergedByLang := DefaultFormatByLang()
+	c.Formatters = defaultFormatters
 	for key, raw := range partial.FormatByLang {
 		rule := defaultFormatByLang[key]
 		if err = json.Unmarshal(raw, &rule); err != nil {
 			return c, err
 		}
-		mergedByLang[key] = rule
+		defaultFormatByLang[key] = rule
 	}
-	c.FormatByLang = mergedByLang
+	c.FormatByLang = defaultFormatByLang
 	if err = validateFormatterConfigs(c.Formatters, c.FormatByLang); err != nil {
 		return c, err
 	}
@@ -409,9 +434,6 @@ func Load(path string) (Config, error) {
 	if c.TabSize < 1 || c.TabSize > 16 {
 		return c, fmt.Errorf("tabSize must be between 1 and 16")
 	}
-	if c.InlineCompletionDebounceMs != 0 && (c.InlineCompletionDebounceMs < 150 || c.InlineCompletionDebounceMs > 3000) {
-		return c, fmt.Errorf("inlineCompletionDebounceMs must be between 150 and 3000")
-	}
 	if c.StickyScrollMaxLines != 0 && (c.StickyScrollMaxLines < 1 || c.StickyScrollMaxLines > 8) {
 		return c, fmt.Errorf("stickyScrollMaxLines must be between 1 and 8")
 	}
@@ -424,16 +446,8 @@ func Load(path string) (Config, error) {
 	if c.TerminalScrollback < 500 || c.TerminalScrollback > 100000 {
 		return c, fmt.Errorf("terminalScrollback must be between 500 and 100000")
 	}
-	if err = c.normalizeSSH(); err != nil {
+	if err = validateToolsMap("tools", c.Tools); err != nil {
 		return c, err
-	}
-	if err = validateToolsMap("tools", c.Tools, false); err != nil {
-		return c, err
-	}
-	for host, hc := range c.SSH.Hosts {
-		if err = validateToolsMap("ssh.hosts."+host+".tools", hc.Tools, true); err != nil {
-			return c, err
-		}
 	}
 	return c, nil
 }
@@ -471,10 +485,6 @@ func (c Config) LocalCompletionFallback() bool {
 	return c.CompletionLocalFallback == nil || *c.CompletionLocalFallback
 }
 
-func (c Config) InlineCompletionEnabled() bool {
-	return c.InlineCompletion == nil || *c.InlineCompletion
-}
-
 func (c Config) InlayHintsEnabled() bool {
 	return c.InlayHints == nil || *c.InlayHints
 }
@@ -497,26 +507,22 @@ func (c Config) EffectiveStickyScrollMaxLines() int {
 	return c.StickyScrollMaxLines
 }
 
-func (c Config) MarkdownPreviewSyncScrollEnabled() bool {
-	return c.MarkdownPreviewSyncScroll == nil || *c.MarkdownPreviewSyncScroll
-}
-
 // EffectiveUpdateUseGHProxy returns updateUseGHProxy when explicitly set,
-// otherwise inherits pluginUseGHProxy.
+// otherwise defaults to false.
 func (c Config) EffectiveUpdateUseGHProxy() bool {
 	if c.UpdateUseGHProxy != nil {
 		return *c.UpdateUseGHProxy
 	}
-	return c.PluginUseGHProxy
+	return false
 }
 
 // EffectiveToolsUseGHProxy returns toolsUseGHProxy when explicitly set,
-// otherwise inherits pluginUseGHProxy.
+// otherwise defaults to false.
 func (c Config) EffectiveToolsUseGHProxy() bool {
 	if c.ToolsUseGHProxy != nil {
 		return *c.ToolsUseGHProxy
 	}
-	return c.PluginUseGHProxy
+	return false
 }
 
 // ValidToolProbeShell reports whether mode is a supported Tier 6 shell probe mode.
@@ -569,112 +575,26 @@ func (c Config) EffectiveAllToolRecipes() ([]toolmgr.Recipe, error) {
 	return toolmgr.MergeRecipes(c.ToolRecipes, c.ToolCatalogDisableBuiltin, true)
 }
 
-// EffectiveExtraPathsForHost returns ordered extraPaths for local (host == "")
-// or Remote-SSH (host != "") execution.
-func (c Config) EffectiveExtraPathsForHost(host string) []string {
-	var out []string
-	if host != "" {
-		if hc, ok := c.SSH.Hosts[host]; ok {
-			out = append(out, hc.ExtraPaths...)
-		}
-		out = append(out, c.SSH.ExtraPaths...)
+// EffectiveTools returns non-empty local tool binary overrides.
+func (c Config) EffectiveTools() map[string]string {
+	if len(c.Tools) == 0 {
+		return nil
 	}
-	out = append(out, c.ExtraPaths...)
-	return out
-}
-
-// EffectiveToolsForHost returns merged tool binary overrides for local or SSH host.
-func (c Config) EffectiveToolsForHost(host string) map[string]string {
-	var merged map[string]string
-	if len(c.Tools) > 0 {
-		merged = make(map[string]string, len(c.Tools))
-		for k, v := range c.Tools {
-			if strings.TrimSpace(v) != "" {
-				merged[k] = v
-			}
-		}
-	}
-	if host != "" {
-		if hc, ok := c.SSH.Hosts[host]; ok && len(hc.Tools) > 0 {
-			if merged == nil {
-				merged = make(map[string]string, len(hc.Tools))
-			}
-			for k, v := range hc.Tools {
-				if strings.TrimSpace(v) != "" {
-					merged[k] = v
-				}
-			}
+	merged := make(map[string]string, len(c.Tools))
+	for k, v := range c.Tools {
+		if strings.TrimSpace(v) != "" {
+			merged[k] = v
 		}
 	}
 	return merged
 }
 
-// EffectiveServerForHost returns the built-in LSP server configuration for key,
-// merging per-SSH-host overrides when host is non-empty.
-func (c Config) EffectiveServerForHost(host, key string) Server {
-	base := c.Servers[key]
-	if host == "" {
-		return base
-	}
-	hc, ok := c.SSH.Hosts[host]
-	if !ok || len(hc.Servers) == 0 {
-		return base
-	}
-	ov, ok := hc.Servers[key]
-	if !ok {
-		return base
-	}
-	if ov.Disabled != nil {
-		base.Disabled = *ov.Disabled
-	}
-	if strings.TrimSpace(ov.Command) != "" {
-		if ov.Command != base.Command && ov.Fallbacks == nil {
-			base.Fallbacks = nil
-		}
-		base.Command = ov.Command
-	}
-	if ov.Args != nil {
-		cp := make([]string, len(*ov.Args))
-		copy(cp, *ov.Args)
-		base.Args = cp
-	}
-	if ov.Fallbacks != nil {
-		cp := make([]ServerCommand, len(*ov.Fallbacks))
-		copy(cp, *ov.Fallbacks)
-		base.Fallbacks = cp
-	}
-	if len(ov.Env) > 0 {
-		env := make(map[string]string, len(base.Env)+len(ov.Env))
-		for k, v := range base.Env {
-			env[k] = v
-		}
-		for k, v := range ov.Env {
-			env[k] = v
-		}
-		base.Env = env
-	}
-	if ov.InitTimeoutSec > 0 {
-		base.InitTimeoutSec = ov.InitTimeoutSec
-	}
-	if ov.CacheKey != "" {
-		base.CacheKey = ov.CacheKey
-	}
-	if len(ov.Settings) > 0 {
-		base.Settings = ov.Settings
-	}
-	if len(ov.InitializationOptions) > 0 {
-		base.InitializationOptions = ov.InitializationOptions
-	}
-	return base
-}
-
-// ToolResolverConfig builds a toolpath.ResolverConfig from c for the given host
-// (empty string for local workspaces).
-func (c Config) ToolResolverConfig(host string, disableSystemProbe bool) toolpath.ResolverConfig {
+// ToolResolverConfig builds a toolpath.ResolverConfig from c.
+func (c Config) ToolResolverConfig(disableSystemProbe bool) toolpath.ResolverConfig {
 	return toolpath.ResolverConfig{
 		ManagedBinDir:      c.ManagedBinDir(),
-		ExtraPaths:         c.EffectiveExtraPathsForHost(host),
-		ToolOverrides:      c.EffectiveToolsForHost(host),
+		ExtraPaths:         append([]string(nil), c.ExtraPaths...),
+		ToolOverrides:      c.EffectiveTools(),
 		ShellProbeMode:     c.EffectiveToolProbeShell(),
 		DetectMason:        c.EffectiveToolDetectMason(),
 		DisableSystemProbe: disableSystemProbe,
@@ -682,21 +602,10 @@ func (c Config) ToolResolverConfig(host string, disableSystemProbe bool) toolpat
 }
 
 // ValidateToolOverridePath checks whether raw is a valid value for tools.<toolID>.
-// Non-project-local tools (such as rg, git, ssh, and managed installer runtimes)
+// Non-project-local tools (such as rg, git, and managed installer runtimes)
 // must be a bare command name, absolute path, or ~/path so diagnostics and
 // execution never diverge across working directories.
 func ValidateToolOverridePath(toolID, raw string) error {
-	return validateToolOverridePath(toolID, raw, false)
-}
-
-// ValidateRemoteToolOverridePath validates a tool override path targeting a
-// remote SSH host, accepting POSIX absolute paths (such as /usr/local/bin/rg)
-// even when SunBook runs on Windows.
-func ValidateRemoteToolOverridePath(toolID, raw string) error {
-	return validateToolOverridePath(toolID, raw, true)
-}
-
-func validateToolOverridePath(toolID, raw string, allowPOSIXAbs bool) error {
 	s := strings.TrimSpace(raw)
 	if s == "" || toolID == "ruff" {
 		return nil
@@ -707,15 +616,15 @@ func validateToolOverridePath(toolID, raw string, allowPOSIXAbs bool) error {
 	if !strings.ContainsRune(s, '/') && (filepath.Separator == '/' || !strings.ContainsRune(s, filepath.Separator)) {
 		return nil
 	}
-	if filepath.IsAbs(s) || (allowPOSIXAbs && strings.HasPrefix(s, "/")) {
+	if filepath.IsAbs(s) {
 		return nil
 	}
 	return fmt.Errorf("tools.%s must be a bare command name, absolute path, or ~/path (relative paths are not allowed)", toolID)
 }
 
-func validateToolsMap(prefix string, tools map[string]string, allowPOSIXAbs bool) error {
+func validateToolsMap(prefix string, tools map[string]string) error {
 	for id, raw := range tools {
-		if err := validateToolOverridePath(id, raw, allowPOSIXAbs); err != nil {
+		if err := ValidateToolOverridePath(id, raw); err != nil {
 			return fmt.Errorf("%s.%s: %w", prefix, id, err)
 		}
 	}
@@ -747,6 +656,14 @@ func Language(path string) (string, string) {
 		return "typescript", "typescript"
 	case ".tsx":
 		return "typescript", "typescriptreact"
+	case ".rs":
+		return "rust", "rust"
+	case ".c", ".h":
+		return "clangd", "c"
+	case ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx":
+		return "clangd", "cpp"
+	case ".java":
+		return "java", "java"
 	}
 	return "", ""
 }
@@ -755,7 +672,6 @@ func Language(path string) (string, string) {
 type DoctorOptions struct {
 	WorkspaceRoot string
 	Trusted       bool
-	HostAlias     string
 	Resolver      *toolpath.Resolver
 }
 
@@ -766,11 +682,14 @@ func Doctor(c Config) string {
 func DoctorWithOptions(c Config, opts DoctorOptions) string {
 	r := opts.Resolver
 	if r == nil {
-		r = toolpath.NewResolver(c.ToolResolverConfig(opts.HostAlias, false))
+		r = toolpath.NewResolver(c.ToolResolverConfig(false))
 	}
 	out := "SunBook dependency check\n\n"
-	serverOrder := []string{"go", "python", "typescript"}
-	seenServers := map[string]bool{"go": true, "python": true, "typescript": true}
+	serverOrder := []string{"go", "python", "typescript", "rust", "clangd", "java"}
+	seenServers := map[string]bool{
+		"go": true, "python": true, "typescript": true,
+		"rust": true, "clangd": true, "java": true,
+	}
 	for _, key := range sortedMapKeys(c.Servers) {
 		if !seenServers[key] {
 			seenServers[key] = true
@@ -778,7 +697,7 @@ func DoctorWithOptions(c Config, opts DoctorOptions) string {
 		}
 	}
 	for _, key := range serverOrder {
-		s := c.EffectiveServerForHost(opts.HostAlias, key)
+		s := c.Servers[key]
 		label := s.Command
 		if label == "" {
 			label = key + " LSP"
@@ -813,7 +732,6 @@ func DoctorWithOptions(c Config, opts DoctorOptions) string {
 		{"git", "git", false},
 		{"rg", "rg", false},
 		{"ruff", "ruff", true},
-		{"ssh", c.SSH.Binary, false},
 		{"", c.Shell, false},
 	} {
 		cmdName := strings.TrimSpace(tool.name)
@@ -885,30 +803,6 @@ func DoctorWithOptions(c Config, opts DoctorOptions) string {
 		out += fmt.Sprintf("  Install catalog: %d recipe(s) active (F1 -> Tools: Manage Language Servers & Tools)\n", len(recipes))
 	}
 
-	configPath := c.FilePath
-	if configPath == "" {
-		configPath = Path()
-	}
-	pluginDir := filepath.Join(filepath.Dir(configPath), "plugins")
-	out += "\nPlugins: " + pluginDir + "\n"
-	out += "  Default isolation: " + plugin.IsolationDescription(plugin.Manifest{}) + "\n"
-	out += "  " + plugin.FileAccessDescription() + "\n"
-	entries, err := plugin.Discover(pluginDir)
-	if err != nil {
-		out += "  " + err.Error() + "\n"
-	}
-	for _, entry := range entries {
-		state := "disabled"
-		pref := c.Plugins[entry.Manifest.ID]
-		if entry.Error != "" {
-			state = "invalid: " + entry.Error
-		} else if pref.Enabled && pref.Fingerprint != entry.Fingerprint {
-			state = "package review required"
-		} else if pref.Enabled {
-			state = "enabled (runtime health is shown in Plugins)"
-		}
-		out += fmt.Sprintf("  %s %s · %s\n", entry.Manifest.ID, entry.Manifest.Version, state)
-	}
 	caps := terminal.DetectCurrentIconCapabilities()
 	termDesc := caps.Reason
 	if !strings.HasPrefix(strings.ToLower(termDesc), strings.ToLower(caps.Terminal)) {

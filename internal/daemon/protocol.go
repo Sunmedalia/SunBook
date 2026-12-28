@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"time"
 )
 
@@ -153,7 +154,6 @@ type WelcomeResponse struct {
 	OpenDocs        int       `json:"openDocs,omitempty"`
 	DirtyDocs       int       `json:"dirtyDocs,omitempty"`
 	Terminals       int       `json:"terminals,omitempty"`
-	ForwardedPorts  int       `json:"forwardedPorts,omitempty"`
 	StartedAt       time.Time `json:"startedAt,omitempty"`
 	SafeShutdown    bool      `json:"safeShutdown,omitempty"`
 	IdleShutdown    bool      `json:"idleShutdown,omitempty"`
@@ -260,22 +260,42 @@ func FilterToolEnv(env map[string]string) map[string]string {
 	return out
 }
 
-// WriteFrame writes a single framed message (1-byte type + 4-byte length + payload).
+var frameWriteBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 16*1024)
+		return &b
+	},
+}
+
+// WriteFrame writes a single framed message (1-byte type + 4-byte length + payload)
+// in a single coalesced write to minimize Unix socket syscalls.
 // Callers sharing a writer across goroutines must synchronize writes.
 func WriteFrame(w io.Writer, typ byte, payload []byte) error {
 	if len(payload) > maxFramePayload {
 		return fmt.Errorf("daemon frame too large: %d bytes", len(payload))
 	}
-	var hdr [5]byte
-	hdr[0] = typ
-	binary.BigEndian.PutUint32(hdr[1:], uint32(len(payload)))
-	if err := writeAll(w, hdr[:]); err != nil {
-		return err
-	}
+	total := 5 + len(payload)
 	if len(payload) == 0 {
-		return nil
+		var hdr [5]byte
+		hdr[0] = typ
+		return writeAll(w, hdr[:])
 	}
-	return writeAll(w, payload)
+	bp := frameWriteBufPool.Get().(*[]byte)
+	buf := *bp
+	if cap(buf) < total {
+		buf = make([]byte, total)
+	} else {
+		buf = buf[:total]
+	}
+	buf[0] = typ
+	binary.BigEndian.PutUint32(buf[1:5], uint32(len(payload)))
+	copy(buf[5:], payload)
+	err := writeAll(w, buf)
+	if cap(buf) <= 256*1024 {
+		*bp = buf[:0]
+		frameWriteBufPool.Put(bp)
+	}
+	return err
 }
 
 func writeAll(w io.Writer, p []byte) error {
@@ -294,22 +314,35 @@ func writeAll(w io.Writer, p []byte) error {
 
 // ReadFrame reads a single framed message.
 func ReadFrame(r io.Reader) (byte, []byte, error) {
+	return ReadFrameInto(r, nil)
+}
+
+// ReadFrameInto reads a single framed message, reusing buf's backing array
+// when its capacity is sufficient. The returned payload slice aliases buf.
+func ReadFrameInto(r io.Reader, buf []byte) (byte, []byte, error) {
 	var hdr [5]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return 0, nil, err
+		return 0, buf[:0], err
 	}
 	size := binary.BigEndian.Uint32(hdr[1:])
 	if size > maxFramePayload {
-		return 0, nil, fmt.Errorf("daemon frame exceeds maximum size (%d bytes)", size)
+		return 0, buf[:0], fmt.Errorf("daemon frame exceeds maximum size (%d bytes)", size)
 	}
-	var payload []byte
-	if size > 0 {
-		payload = make([]byte, size)
-		if _, err := io.ReadFull(r, payload); err != nil {
-			return 0, nil, err
+	if size == 0 {
+		if buf == nil {
+			return hdr[0], nil, nil
 		}
+		return hdr[0], buf[:0], nil
 	}
-	return hdr[0], payload, nil
+	if cap(buf) < int(size) {
+		buf = make([]byte, size)
+	} else {
+		buf = buf[:size]
+	}
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return 0, buf[:0], err
+	}
+	return hdr[0], buf, nil
 }
 
 func WriteJSONFrame(w io.Writer, typ byte, v any) error {

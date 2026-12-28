@@ -161,6 +161,33 @@ func (b *Buffer) writeNode(n *ptNode, out *strings.Builder) {
 	b.writeNode(n.right, out)
 }
 
+func (b *Buffer) writeNodeBytes(n *ptNode, out []byte) []byte {
+	if n == nil {
+		return out
+	}
+	out = b.writeNodeBytes(n.left, out)
+	p := n.piece
+	if p.added {
+		out = append(out, b.added[p.start:p.start+p.len]...)
+	} else {
+		out = append(out, b.original[p.start:p.start+p.len]...)
+	}
+	return b.writeNodeBytes(n.right, out)
+}
+
+// Bytes returns a freshly allocated byte slice containing the full buffer text
+// in a single pass without creating an intermediate string.
+func (b *Buffer) Bytes() []byte {
+	if b == nil || b.length == 0 {
+		return nil
+	}
+	if b.valid {
+		return []byte(b.cache)
+	}
+	out := make([]byte, 0, b.length)
+	return b.writeNodeBytes(b.root, out)
+}
+
 func (b *Buffer) String() string {
 	if !b.valid {
 		if b.root == nil {
@@ -477,7 +504,38 @@ func (b *Buffer) applyBatch(edits []Edit) {
 	for _, e := range edits {
 		keep(at, e.Start)
 		if e.Text != "" {
-			push(b.appendAdded(e.Text))
+			if n := len(out); n > 0 && out[n-1].added && out[n-1].len+len(e.Text) <= 256 {
+				prev := out[n-1]
+				if prev.start+prev.len == len(b.added) {
+					lfEndBefore := len(b.addedLines)
+					if prev.lfEnd == lfEndBefore {
+						startNew := len(b.added)
+						b.added = append(b.added, e.Text...)
+						b.addedLines = scanNewlines(e.Text, startNew, b.addedLines)
+						out[n-1].len += len(e.Text)
+						out[n-1].lfEnd = len(b.addedLines)
+					} else {
+						push(b.appendAdded(e.Text))
+					}
+				} else {
+					// Coalesce adjacent fragmented small added pieces (e.g. multi-cursor typing)
+					// so piece count stays bounded by caret count instead of carets * keystrokes.
+					mergedStart := len(b.added)
+					lfStart := len(b.addedLines)
+					b.added = append(b.added, b.added[prev.start:prev.start+prev.len]...)
+					b.added = append(b.added, e.Text...)
+					b.addedLines = scanNewlinesBytes(b.added[mergedStart:], mergedStart, b.addedLines)
+					out[n-1] = ptPiece{
+						added:   true,
+						start:   mergedStart,
+						len:     prev.len + len(e.Text),
+						lfStart: lfStart,
+						lfEnd:   len(b.addedLines),
+					}
+				}
+			} else {
+				push(b.appendAdded(e.Text))
+			}
 		}
 		at = e.End
 		delta += len(e.Text) - (e.End - e.Start)
@@ -529,9 +587,23 @@ func (b *Buffer) applyInternal(edits []Edit, before, after []Selection, opts App
 	}
 	curBackward := make([]Edit, len(edits))
 	delta := 0
+	var lastCloned string
+	hasLastCloned := false
 	for i, e := range edits {
-		edits[i].Text = strings.Clone(e.Text)
-		curBackward[i] = Edit{Start: e.Start + delta, End: e.Start + delta + len(e.Text), Text: b.Slice(e.Start, e.End)}
+		if e.Text == "" {
+			edits[i].Text = ""
+		} else if hasLastCloned && e.Text == lastCloned {
+			edits[i].Text = lastCloned
+		} else {
+			lastCloned = strings.Clone(e.Text)
+			hasLastCloned = true
+			edits[i].Text = lastCloned
+		}
+		var removed string
+		if e.Start < e.End {
+			removed = b.Slice(e.Start, e.End)
+		}
+		curBackward[i] = Edit{Start: e.Start + delta, End: e.Start + delta + len(e.Text), Text: removed}
 		delta += len(e.Text) - (e.End - e.Start)
 	}
 	b.applyBatch(edits)
@@ -613,9 +685,23 @@ func (b *Buffer) AmendLastTransaction(edits []Edit, after []Selection) bool {
 	}
 	curBackward := make([]Edit, len(edits))
 	delta := 0
+	var lastCloned string
+	hasLastCloned := false
 	for i, e := range edits {
-		edits[i].Text = strings.Clone(e.Text)
-		curBackward[i] = Edit{Start: e.Start + delta, End: e.Start + delta + len(e.Text), Text: b.Slice(e.Start, e.End)}
+		if e.Text == "" {
+			edits[i].Text = ""
+		} else if hasLastCloned && e.Text == lastCloned {
+			edits[i].Text = lastCloned
+		} else {
+			lastCloned = strings.Clone(e.Text)
+			hasLastCloned = true
+			edits[i].Text = lastCloned
+		}
+		var removed string
+		if e.Start < e.End {
+			removed = b.Slice(e.Start, e.End)
+		}
+		curBackward[i] = Edit{Start: e.Start + delta, End: e.Start + delta + len(e.Text), Text: removed}
 		delta += len(e.Text) - (e.End - e.Start)
 	}
 	prev := b.history[b.index-1]
@@ -806,9 +892,16 @@ func tryCoalesceTransaction(prev transaction, kind EditCoalesce, edits, curBackw
 		mergedForward := make([]Edit, k)
 		mergedBackward := make([]Edit, k)
 		delta := 0
+		sharedPrev := prev.Forward[0].Text
+		sharedAdd := edits[0].Text
+		sharedMerged := sharedPrev + sharedAdd
 		for i := range k {
 			f := prev.Forward[i]
-			f.Text = f.Text + edits[i].Text
+			if f.Text == sharedPrev && edits[i].Text == sharedAdd {
+				f.Text = sharedMerged
+			} else {
+				f.Text = f.Text + edits[i].Text
+			}
 			mergedForward[i] = f
 			mergedBackward[i] = Edit{
 				Start: f.Start + delta,
@@ -1038,12 +1131,81 @@ func (b *Buffer) Redo() ([]Selection, bool) {
 	return append([]Selection(nil), t.After...), true
 }
 
+func isASCIIPrintableOrTab(b byte) bool {
+	return b == '\t' || (b >= 0x20 && b < 0x7f)
+}
+
+// isGraphemePrepend reports whether r is a Unicode Grapheme_Cluster_Break=Prepend
+// code point (UAX #29 GB9b) or an unrecognized format control that could join
+// with a following character.
+func isGraphemePrepend(r rune) bool {
+	if r < 0x0600 {
+		return false
+	}
+	if r >= 0x4e00 && r <= 0x9fff {
+		return false
+	}
+	if r >= 0x1f000 {
+		return false
+	}
+	return unicode.Is(unicode.Cf, r) || (r >= 0x11000 && r <= 0x11fff)
+}
+
+// graphemeWindowStart finds a guaranteed UAX #29 grapheme break boundary at or
+// before p within the same line. Under UAX #29, printable ASCII/tab bytes and
+// CJK Unified Ideographs (U+4E00..U+9FFF) can only join with a preceding
+// Prepend character (GB9b), so walking back to the nearest non-Prepend boundary
+// keeps Prev/Snap strictly O(1) even on megabyte Unicode single lines.
+func graphemeWindowStart(s string, p int) int {
+	for i := p - 1; i > 0; {
+		b := s[i]
+		if b == '\n' {
+			return i + 1
+		}
+		if isASCIIPrintableOrTab(b) {
+			prev, _ := utf8.DecodeLastRuneInString(s[:i])
+			if !isGraphemePrepend(prev) {
+				return i
+			}
+			i--
+			continue
+		}
+		// UTF-8 continuation bytes are 0x80..0xBF; skip back to lead byte.
+		if b&0xc0 == 0x80 {
+			i--
+			continue
+		}
+		r, _ := utf8.DecodeRuneInString(s[i:])
+		if r >= 0x4e00 && r <= 0x9fff {
+			prev, _ := utf8.DecodeLastRuneInString(s[:i])
+			if !isGraphemePrepend(prev) {
+				return i
+			}
+		}
+		i--
+	}
+	if p > 0 && s[0] == '\n' {
+		return 1
+	}
+	return 0
+}
+
 func Prev(s string, p int) int {
 	p = max(0, min(p, len(s)))
 	if p == 0 {
 		return 0
 	}
-	start := strings.LastIndexByte(s[:p-1], '\n') + 1
+	b1 := s[p-1]
+	if b1 == '\n' {
+		if p >= 2 && s[p-2] == '\r' {
+			return p - 2
+		}
+		return p - 1
+	}
+	if isASCIIPrintableOrTab(b1) && (p == 1 || s[p-2] < 0x80) {
+		return p - 1
+	}
+	start := graphemeWindowStart(s, p-1)
 	g := uniseg.NewGraphemes(s[start:p])
 	at := 0
 	for g.Next() {
@@ -1058,7 +1220,11 @@ func Snap(s string, p int) int {
 	if p == 0 || p == len(s) {
 		return p
 	}
-	start := strings.LastIndexByte(s[:p], '\n') + 1
+	bPrev, bCur := s[p-1], s[p]
+	if bPrev < 0x80 && bCur < 0x80 && !(bPrev == '\r' && bCur == '\n') {
+		return p
+	}
+	start := graphemeWindowStart(s, p)
 	g := uniseg.NewGraphemes(s[start:])
 	for g.Next() {
 		lo, hi := g.Positions()
@@ -1073,6 +1239,16 @@ func Snap(s string, p int) int {
 }
 func Next(s string, p int) int {
 	p = max(0, min(p, len(s)))
+	if p >= len(s) {
+		return len(s)
+	}
+	b0 := s[p]
+	if b0 == '\n' {
+		return p + 1
+	}
+	if isASCIIPrintableOrTab(b0) && (p+1 == len(s) || s[p+1] < 0x80) {
+		return p + 1
+	}
 	g := uniseg.NewGraphemes(s[p:])
 	if g.Next() {
 		_, end := g.Positions()
@@ -1147,7 +1323,31 @@ func WordMove(s string, p, dir int) int {
 }
 func Width(s string, tab int) int { return Column(s, len(s), tab) }
 func Column(s string, offset, tab int) int {
+	if offset <= 0 || len(s) == 0 {
+		return 0
+	}
 	tab = max(1, tab)
+	limit := min(offset, len(s))
+	// Fast path for printable ASCII + tabs (checking the byte at limit too so
+	// byte limit-1 cannot combine with a non-ASCII combining mark at limit).
+	ascii := limit == len(s) || s[limit] < 0x80
+	if ascii {
+		col := 0
+		for i := 0; i < limit; i++ {
+			c := s[i]
+			if c == '\t' {
+				col += tab - col%tab
+			} else if c >= 0x20 && c < 0x7f {
+				col++
+			} else {
+				ascii = false
+				break
+			}
+		}
+		if ascii {
+			return col
+		}
+	}
 	col := 0
 	g := uniseg.NewGraphemes(s)
 	for g.Next() {
@@ -1164,8 +1364,37 @@ func Column(s string, offset, tab int) int {
 	return col
 }
 func Offset(s string, col, tab int) int {
-	x := 0
+	if col <= 0 || len(s) == 0 {
+		return 0
+	}
 	tab = max(1, tab)
+	// Fast path for pure printable ASCII + tab lines.
+	ascii := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c != '\t' && (c < 0x20 || c >= 0x7f) {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		x := 0
+		for i := 0; i < len(s); i++ {
+			w := 1
+			if s[i] == '\t' {
+				w = tab - x%tab
+			}
+			if col < x+w {
+				if col-x >= (w+1)/2 {
+					return i + 1
+				}
+				return i
+			}
+			x += w
+		}
+		return len(s)
+	}
+	x := 0
 	g := uniseg.NewGraphemes(s)
 	for g.Next() {
 		a, z := g.Positions()
@@ -1259,10 +1488,18 @@ func (b *Buffer) complete(lo, n int, results ...int) bool {
 	return true
 }
 
-// Snap, Prev and Next are the Buffer forms of the package functions; they read
-// only the lines around p instead of the whole document.
+// Snap, Prev and Next are the Buffer forms of the package functions; they use
+// an O(1) zero-allocation ASCII fast path and otherwise read only the local
+// line window instead of the whole document.
 func (b *Buffer) Snap(p int) int {
 	p = max(0, min(p, b.length))
+	if p == 0 || p == b.length {
+		return p
+	}
+	bPrev, bCur := b.ByteAt(p-1), b.ByteAt(p)
+	if bPrev < 0x80 && bCur < 0x80 && !(bPrev == '\r' && bCur == '\n') {
+		return p
+	}
 	s, lo := b.window(p, 0)
 	return lo + Snap(s, p-lo)
 }
@@ -1271,11 +1508,31 @@ func (b *Buffer) Prev(p int) int {
 	if p == 0 {
 		return 0
 	}
+	b1 := b.ByteAt(p - 1)
+	if b1 == '\n' {
+		if p >= 2 && b.ByteAt(p-2) == '\r' {
+			return p - 2
+		}
+		return p - 1
+	}
+	if isASCIIPrintableOrTab(b1) && (p == 1 || b.ByteAt(p-2) < 0x80) {
+		return p - 1
+	}
 	s, lo := b.window(p-1, 0)
 	return lo + Prev(s, p-lo)
 }
 func (b *Buffer) Next(p int) int {
 	p = max(0, min(p, b.length))
+	if p >= b.length {
+		return b.length
+	}
+	b0 := b.ByteAt(p)
+	if b0 == '\n' {
+		return p + 1
+	}
+	if isASCIIPrintableOrTab(b0) && (p+1 == b.length || b.ByteAt(p+1) < 0x80) {
+		return p + 1
+	}
 	s, lo := b.window(p, 0)
 	return lo + Next(s, p-lo)
 }

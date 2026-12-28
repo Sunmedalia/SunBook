@@ -451,7 +451,6 @@ func (a *App) drawIconPreview(m *modal, r rect) {
 				{"activity.explorer", "Explorer"},
 				{"activity.search", "Search"},
 				{"activity.git", "Git"},
-				{"activity.plugins", "Plugins"},
 				{"app.settings", "Settings"},
 			} {
 				st := a.base.Background(a.colors.inset).Foreground(a.colors.muted)

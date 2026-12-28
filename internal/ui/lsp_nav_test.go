@@ -678,9 +678,9 @@ func TestHardConstraintsToolbarCommandsAndSettingsPreserved(t *testing.T) {
 		}
 	}
 
-	// 3. Settings indices 0..5 must remain intact.
+	// 3. Settings indices 0..4 must remain intact.
 	a.settings()
-	wantSettings := []string{"Theme…", "File Icons…", "Button & Sidebar Icons…", "Plugin Settings…", "Plugins…", "Word Wrap…"}
+	wantSettings := []string{"Theme…", "File Icons…", "Button & Sidebar Icons…", "Word Wrap…", "Font Display…"}
 	if !a.settingsTabActive() || len(a.settingsTab.AllEntries) < len(wantSettings) {
 		t.Fatalf("unexpected Settings entries: %+v", a.settingsTab)
 	}

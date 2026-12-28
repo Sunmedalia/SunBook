@@ -178,21 +178,6 @@ func TestDisplayMapInlaysAndMultiLineGhostCoordinateMapping(t *testing.T) {
 	if off := DisplayOffsetAtCol(line, rows[0], 8, 4); off != 5 {
 		t.Fatalf("DisplayOffsetAtCol(col 8) = %d, want 5", off)
 	}
-
-	// Multi-line ghost text expands into DisplayRowVirtualBlock rows cleanly.
-	gRows := BuildVisibleRowsInto(nil, ViewportRequest{
-		Buffer: b,
-		Height: 5,
-		Config: DisplayConfig{WrapWidth: 80, TabSize: 4},
-		Ghost:  &GhostBlockSpec{Row: 0, ByteInRow: 4, Lines: []string{"1,", "  2", "  3"}},
-	})
-	if len(gRows) != 4 || !gRows[0].GhostSplit || gRows[1].Kind != DisplayRowVirtualBlock || gRows[2].Kind != DisplayRowVirtualBlock || gRows[2].BlockTail != "42)" || gRows[3].LogicalRow != 1 {
-		t.Fatalf("unexpected multi-line ghost DisplayRows: %+v", gRows)
-	}
-	// Clicking on last virtual block row in the tail ("42)" after "  3" width 3) maps into the tail offset.
-	if off := DisplayOffsetAtCol(line, gRows[2], 4, 4); off != 5 {
-		t.Fatalf("DisplayOffsetAtCol on ghost tail = %d, want 5", off)
-	}
 }
 
 func TestWrapLineWithInlaysLeadingAndBoundaryConsistency(t *testing.T) {
@@ -468,4 +453,41 @@ func BenchmarkUnwrappedLongLineWithInlays(b *testing.B) {
 			}
 		})
 	}
+}
+
+func BenchmarkWrapLongLine(b *testing.B) {
+	asciiLine := strings.Repeat("alpha beta gamma delta epsilon zeta ", 120)
+	cjkLine := strings.Repeat("中文性能测试代码编辑器长行自动换行 ", 120)
+	b.Run("ASCII_cold", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			_ = WrapLine(asciiLine, 80, 4)
+		}
+	})
+	b.Run("CJK_cold", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			_ = WrapLine(cjkLine, 80, 4)
+		}
+	})
+	b.Run("ASCII_cached", func(b *testing.B) {
+		buf := text.New(asciiLine + "\n")
+		cache := NewWrapCache()
+		req := ViewportRequest{
+			Buffer: buf,
+			Height: 40,
+			Config: DisplayConfig{
+				Wrap:      true,
+				WrapWidth: 80,
+				TabSize:   4,
+				WrapCache: cache,
+			},
+		}
+		rows := BuildVisibleRowsInto(nil, req)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			rows = BuildVisibleRowsInto(rows[:0], req)
+		}
+	})
 }

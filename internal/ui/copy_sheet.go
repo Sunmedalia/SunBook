@@ -300,7 +300,6 @@ func (a *App) openCopySheet(raw, source string, exitCopyOnClose bool) bool {
 	a.hoverCommand, a.hoverHint = "", ""
 	a.pressedCommand = ""
 	a.terminalMenu = nil
-	a.clearPluginPopover()
 
 	rawLines, maxW := normalizeCopySheetLines(raw, a.cfg.TabSize)
 	a.copySheet = &copySheetState{

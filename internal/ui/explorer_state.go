@@ -18,6 +18,7 @@ type explorerState struct {
 	treeFiles                        fileIndex
 	treeMatchQuery                   string
 	treeMatches                      []int
+	treeFilterBuf                    []treeEntry
 	treeIndexReady, treeIndexLoading bool
 	treeIndexSeq                     int
 	treeIndexCancel                  context.CancelFunc

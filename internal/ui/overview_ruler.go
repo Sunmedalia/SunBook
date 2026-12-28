@@ -66,6 +66,18 @@ func computeOverviewRuler(
 	edFind *editorFindState,
 	docHighlights []docHighlightSpan,
 ) []overviewSlot {
+	return computeOverviewRulerInto(nil, v, barH, diags, gutterDiff, edFind, docHighlights)
+}
+
+func computeOverviewRulerInto(
+	dst []overviewSlot,
+	v *editor.View,
+	barH int,
+	diags *diagnosticCache,
+	gutterDiff gitservice.GutterDiff,
+	edFind *editorFindState,
+	docHighlights []docHighlightSpan,
+) []overviewSlot {
 	if v == nil || v.Doc == nil || v.Doc.Buffer == nil || barH <= 0 {
 		return nil
 	}
@@ -74,7 +86,13 @@ func computeOverviewRuler(
 	if lineCount <= 0 {
 		return nil
 	}
-	slots := make([]overviewSlot, barH)
+	var slots []overviewSlot
+	if cap(dst) >= barH {
+		slots = dst[:barH]
+		clear(slots)
+	} else {
+		slots = make([]overviewSlot, barH)
+	}
 
 	// 1. Git diff hunks (O(Hunks)).
 	for _, h := range gutterDiff.Hunks {
@@ -273,7 +291,14 @@ func (a *App) drawEditorScrollbarWithOverview(
 	}
 	var slots []overviewSlot
 	if a.cfg.OverviewRulerEnabled() {
-		slots = computeOverviewRuler(v, area.H, diags, gutterDiff, edFind, a.docHighlightsForDoc(v.Doc))
+		var dst []overviewSlot
+		if p := a.findPane(paneID); p != nil {
+			dst = p.OverviewSlots
+		}
+		slots = computeOverviewRulerInto(dst, v, area.H, diags, gutterDiff, edFind, a.docHighlightsForDoc(v.Doc))
+		if p := a.findPane(paneID); p != nil {
+			p.OverviewSlots = slots
+		}
 	}
 	bar := contentScrollbar{
 		rect:     rect{area.X + area.W - 1, area.Y, 1, area.H},

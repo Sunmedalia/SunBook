@@ -49,15 +49,15 @@ func TestHitboxRegistryZOrderAndOpaqueBarriers(t *testing.T) {
 	}
 
 	// Reset clears hitboxes and anchors cleanly.
-	reg.AddAnchor("plugin.statusbar:demo", rect{10, 20, 8, 1})
-	if got, ok := reg.Anchor("plugin.statusbar:demo"); !ok || got.W != 8 {
+	reg.AddAnchor("statusbar:demo", rect{10, 20, 8, 1})
+	if got, ok := reg.Anchor("statusbar:demo"); !ok || got.W != 8 {
 		t.Fatalf("Anchor lookup failed: (%+v, %v)", got, ok)
 	}
 	reg.Reset()
 	if _, ok := reg.HitTop(6, 0, nil); ok {
 		t.Fatal("expected HitTop to return false after Reset")
 	}
-	if _, ok := reg.Anchor("plugin.statusbar:demo"); ok {
+	if _, ok := reg.Anchor("statusbar:demo"); ok {
 		t.Fatal("expected Anchor to be cleared after Reset")
 	}
 }

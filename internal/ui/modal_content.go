@@ -8,26 +8,20 @@ const (
 	modalKindGeneric modalKind = iota
 	modalKindOpenPicker
 	modalKindPickerPreview
-	modalKindPluginStore
 	modalKindAppUpdate
 	modalKindFontPreview
 	modalKindIconPreview
 	modalKindThemePreview
 	modalKindFindInFile
 	modalKindSettings
-	modalKindPluginCommands
 	modalKindDiffViewer
-	modalKindRemoteConnect
-	modalKindRemotePorts
 	modalKindExitPrompt
-	modalKindAgentHistory
-	modalKindAgentConfig
 )
 
 func (k modalKind) isSettingsFamily() bool {
 	switch k {
 	case modalKindSettings, modalKindAppUpdate, modalKindThemePreview,
-		modalKindIconPreview, modalKindFontPreview, modalKindAgentConfig:
+		modalKindIconPreview, modalKindFontPreview:
 		return true
 	}
 	return false
@@ -143,11 +137,6 @@ func (m *modal) themePreview() *themePreview {
 func (m *modal) appUpdate() *appUpdateModal {
 	u, _ := modalContentAs[*appUpdateModal](m)
 	return u
-}
-
-func (m *modal) pluginStore() *pluginStoreModal {
-	s, _ := modalContentAs[*pluginStoreModal](m)
-	return s
 }
 
 func (m *modal) openPicker() *openPicker {

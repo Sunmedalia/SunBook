@@ -35,7 +35,7 @@ jobs:
       - name: Check Go formatting
         shell: bash
         run: |
-          files=$(gofmt -l cmd internal sdk/go plugins)
+          files=$(gofmt -l cmd internal)
           if [ -n "$files" ]; then
             echo "$files"
             exit 1
@@ -69,31 +69,6 @@ jobs:
         run: |
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o /dev/null ./cmd/sunbook
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
-      - name: Test and vet Go plugin SDK and native Go plugins
-        shell: bash
-        run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            (cd sdk/go && go test -count=1 ./... && go vet ./...)
-            (cd plugins && go test -count=1 ./... && go vet ./...)
-          else
-            (cd sdk/go && go test -race -count=1 ./... && go vet ./...)
-            (cd plugins && go test -race -count=1 ./... && go vet ./...)
-          fi
-      - name: Build and handshake-check all native Go plugins
-        shell: bash
-        run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            go build -trimpath -ldflags "-s -w" -o sunbook.exe ./cmd/sunbook
-            go run ./cmd/pluginpack build --output dist/plugins
-            for id in text-tools markdown-tools send-to-terminal system-monitor ai-explain ai-complete lsp-rust lsp-clangd lsp-java; do
-              ./sunbook.exe --check-plugin "dist/plugins/$id"
-            done
-          else
-            make build build-plugins
-            for id in text-tools markdown-tools send-to-terminal system-monitor ai-explain ai-complete lsp-rust lsp-clangd lsp-java; do
-              ./sunbook --check-plugin "dist/plugins/$id"
-            done
-          fi
       - name: Run PTY smoke suite (Unix)
         if: runner.os != 'Windows'
         run: make smoke

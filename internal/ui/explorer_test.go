@@ -17,6 +17,8 @@ func waitUpdates(t *testing.T, a *App, ready func() bool) {
 		select {
 		case update := <-a.updates:
 			update()
+		case <-a.termWake:
+			a.drainPendingTerminals()
 		case <-deadline:
 			t.Fatal("background update timed out")
 		}

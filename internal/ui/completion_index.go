@@ -2,7 +2,6 @@ package ui
 
 import (
 	"context"
-	stdpath "path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -90,7 +89,7 @@ func (a *App) invalidateDirSymbols(dir string) {
 
 // dirSymbolsFor returns cached AST declaration/member symbols for same-language
 // sibling files in d's directory. If the cache is missing or stale it triggers
-// a bounded background refresh (compatible with both local and Remote-SSH).
+// a bounded background refresh.
 func (a *App) dirSymbolsFor(d *editor.Document) []dirCompletionSymbol {
 	if d == nil || d.Path == "" || !syntax.IsCodeLanguage(d.Path) {
 		return nil
@@ -158,7 +157,6 @@ func (a *App) warmDirSymbols(dir, langFamily string) {
 	cacheGen := cache.gen
 	wsGen := a.workspaceGen
 	ws := a.workspace()
-	remotePOSIX := usesRemotePOSIXTarget(ws.Target())
 
 	go func() {
 		ctx, cancel := context.WithTimeout(a.ctx, 3*time.Second)
@@ -201,12 +199,7 @@ func (a *App) warmDirSymbols(dir, langFamily string) {
 				if ctx.Err() != nil || len(out) >= dirSymbolCacheMaxSymbols {
 					break
 				}
-				var fullPath string
-				if remotePOSIX {
-					fullPath = stdpath.Join(dir, f.name)
-				} else {
-					fullPath = filepath.Join(dir, f.name)
-				}
+				fullPath := filepath.Join(dir, f.name)
 				prev, readErr := ws.ReadPreview(ctx, fullPath, dirSymbolCacheMaxFileBytes)
 				if readErr != nil || len(prev.Data) == 0 || prev.Size > dirSymbolCacheMaxFileSize {
 					continue
