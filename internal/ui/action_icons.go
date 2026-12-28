@@ -96,6 +96,8 @@ func (a *App) actionIconForMode(mode, id, label string) string {
 		nerd, uni, asc = "\uf141", "…", ".."
 	case "app.help":
 		nerd, uni, asc = "\uf059", "?", "?"
+	case "view.hintBar":
+		nerd, uni, asc = "\uf05a", "ⓘ", "i"
 	case "app.settings", "view.fileIcons", "view.actionIcons", "view.compactUI":
 		nerd, uni, asc = "\uf013", "⚙", "*"
 	case "file.editPreview":

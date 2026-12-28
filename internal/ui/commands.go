@@ -52,6 +52,7 @@ func (a *App) registerCommands() {
 		{"view.copyModeNativeSheet", "Preferences: Copy Mode Native Sheet…", "", a.chooseCopyModeNativeSheet},
 		{"view.mouseCapture", "Preferences: Toggle Mouse Capture (native terminal select & copy)", "alt+shift+m", a.toggleMouseCapture},
 		{"view.compactUI", "Preferences: Toggle Compact UI", "", a.toggleCompactUI},
+		{"view.hintBar", "View: Toggle Hint Bar", "", a.toggleHintBar},
 		{"view.overviewRuler", "View: Toggle Scrollbar Overview Ruler", "", a.toggleOverviewRuler},
 		{"view.stickyScroll", "View: Toggle Sticky Scroll", "", a.toggleStickyScroll},
 		{"view.fileIcons", "Preferences: File Icon Theme…", "", a.chooseFileIcons},

@@ -602,3 +602,111 @@ func TestZenModeToggleRestoresChromeAndPreservesInvariants(t *testing.T) {
 		t.Fatalf("Zen split active header missing at row 0: %q", ch)
 	}
 }
+
+func TestHintBarHiddenByDefaultExpandsViewportAndTogglesViaStatusButton(t *testing.T) {
+	a, mt := testApp(t)
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	a.cfg.FilePath = cfgPath
+
+	if a.cfg.ShowHintBar {
+		t.Fatal("expected ShowHintBar disabled by default")
+	}
+	a.draw()
+	_, h := a.screen.Size()
+	defaultEditorRect := a.rects[0]
+	defaultSideH := a.sideRect.H
+	defaultActH := a.activityRect.H
+	if strings.Contains(screenRowText(a, h-2), "F1 Commands") {
+		t.Fatalf("expected bottom hint bar hidden by default, got row h-2 = %q", screenRowText(a, h-2))
+	}
+	statusText := screenRowText(a, h-1)
+	if !strings.Contains(statusText, "Hints") {
+		t.Fatalf("expected status bar Hints button when hidden, got %q", statusText)
+	}
+
+	// Hover hints and long notifications appear cleanly inline in the status bar when hidden.
+	a.hoverHint = "Hover tip message"
+	a.draw()
+	if got := screenRowText(a, h-1); !strings.Contains(got, "Hover tip message") {
+		t.Fatalf("expected hoverHint in status bar, got %q", got)
+	}
+	a.hoverHint = ""
+
+	a.notify(previewReadOnlyNotice)
+	a.draw()
+	if got := screenRowText(a, h-1); !strings.Contains(got, previewReadOnlyNotice) {
+		t.Fatalf("expected untruncated notification in status bar, got %q", got)
+	}
+	a.message = ""
+
+	// Clicking status-bar Hints button opens the dedicated bottom hint bar, shrinks viewport by 1 row, and persists.
+	clickCommand(t, a, "view.hintBar")
+	a.mouse(tcell.NewEventMouse(defaultEditorRect.X+1, defaultEditorRect.Y+1, 0, tcell.ModNone))
+	a.draw()
+	if !a.cfg.ShowHintBar {
+		t.Fatal("clicking view.hintBar did not enable ShowHintBar")
+	}
+	if a.rects[0].H != defaultEditorRect.H-1 || a.sideRect.H != defaultSideH-1 || a.activityRect.H != defaultActH-1 {
+		t.Fatalf("showing hint bar did not shrink heights by 1: editor=%d/%d side=%d/%d act=%d/%d",
+			a.rects[0].H, defaultEditorRect.H, a.sideRect.H, defaultSideH, a.activityRect.H, defaultActH)
+	}
+	if got := screenRowText(a, h-2); !strings.Contains(got, "F1 Commands") {
+		t.Fatalf("expected hint bar on row h-2 after toggle on, got %q", got)
+	}
+	loaded, err := config.Load(cfgPath)
+	if err != nil || !loaded.ShowHintBar {
+		t.Fatalf("ShowHintBar=true did not persist: %+v err=%v", loaded, err)
+	}
+
+	// Clicking Hints again hides the bar, restores the +1 viewport row, and persists.
+	clickCommand(t, a, "view.hintBar")
+	a.draw()
+	if a.cfg.ShowHintBar {
+		t.Fatal("clicking view.hintBar again did not hide ShowHintBar")
+	}
+	if a.rects[0].H != defaultEditorRect.H || a.sideRect.H != defaultSideH || a.activityRect.H != defaultActH {
+		t.Fatalf("hiding hint bar did not restore +1 height: editor=%d/%d side=%d/%d act=%d/%d",
+			a.rects[0].H, defaultEditorRect.H, a.sideRect.H, defaultSideH, a.activityRect.H, defaultActH)
+	}
+	loaded, err = config.Load(cfgPath)
+	if err != nil || loaded.ShowHintBar {
+		t.Fatalf("ShowHintBar=false did not persist: %+v err=%v", loaded, err)
+	}
+
+	// Zen mode suppresses both the hint bar and status-bar Hints button even when ShowHintBar=true.
+	a.execute("view.hintBar")
+	a.execute("view.zen")
+	a.draw()
+	for _, b := range a.buttons {
+		if b.Command == "view.hintBar" {
+			t.Fatalf("did not expect view.hintBar button in Zen Mode: %+v", b)
+		}
+	}
+	if a.rects[0].H != h-1 {
+		t.Fatalf("Zen mode editor height = %d, want %d", a.rects[0].H, h-1)
+	}
+	a.execute("view.zen")
+
+	// Verify zero status-bar button overlaps or out-of-bounds rects across widths for both states.
+	a.git.Root = a.root
+	a.git.Branch = "main"
+	for _, show := range []bool{false, true} {
+		a.cfg.ShowHintBar = show
+		for _, sz := range []vt.Coord{{X: 110, Y: 32}, {X: 60, Y: 14}, {X: 38, Y: 12}, {X: 35, Y: 10}, {X: 24, Y: 7}} {
+			mt.SetSize(sz)
+			a.screen.Sync()
+			a.draw()
+			w, hh := a.screen.Size()
+			for i, b := range a.buttons {
+				if b.X < 0 || b.Y < 0 || b.X+b.W > w || b.Y >= hh {
+					t.Fatalf("show=%v size=%v button out of bounds: %+v", show, sz, b)
+				}
+				for _, other := range a.buttons[:i] {
+					if b.Y == other.Y && b.X < other.X+other.W && b.X+b.W > other.X {
+						t.Fatalf("show=%v size=%v overlapping buttons: %+v vs %+v", show, sz, b, other)
+					}
+				}
+			}
+		}
+	}
+}

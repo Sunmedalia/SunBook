@@ -391,27 +391,53 @@ func selectionStatusSummary(v *editor.View) string {
 func (a *App) drawStatus(width, y int) {
 	style := a.chrome
 	a.fill(rect{0, y, width, 1}, style)
+	zenEditor := a.zen && !a.comparing()
+
+	hintBtnLabel := ""
+	if !zenEditor {
+		switch {
+		case width >= 52:
+			hintBtnLabel = " Hints "
+		case width >= 38:
+			if a.effectiveActivityIcons() == "ascii" {
+				hintBtnLabel = " i "
+			} else {
+				hintBtnLabel = " ⓘ "
+			}
+		}
+	}
+	hintBtnW := text.Width(hintBtnLabel, 4)
+	rightLimit := width - 1
+	hintBtnX := 0
+	if hintBtnW > 0 {
+		hintBtnX = width - 1 - hintBtnW
+		rightLimit = hintBtnX - 1
+	}
+
 	branch := a.git.Branch
 	if branch == "" {
 		branch = "workspace"
 	}
-	right := a.status()
+	fullRight := a.status()
+	var compactRight string
 	if a.comparing() {
-		right = fmt.Sprintf("+%d / −%d lines   Read-only diff", a.comparison.Added, a.comparison.Removed)
-	}
-	if text.Width(right, 4) > width-20 {
+		fullRight = fmt.Sprintf("+%d / −%d lines   Read-only diff", a.comparison.Added, a.comparison.Removed)
+		compactRight = "Read-only diff"
+	} else {
 		v := a.view()
 		row, col := v.Doc.Buffer.Position(v.Head())
-		right = positionLabel(row, text.Column(v.Doc.Buffer.Line(row), col, a.docTabSize(v.Doc)))
+		compactRight = positionLabel(row, text.Column(v.Doc.Buffer.Line(row), col, a.docTabSize(v.Doc)))
 		if summary := selectionStatusSummary(v); summary != "" {
-			right += " · " + summary
-		}
-		if a.comparing() {
-			right = "Read-only diff"
+			compactRight += " · " + summary
 		}
 	}
-	right = fitLabel(right, max(0, width-2))
-	rightX := max(1, width-text.Width(right, 4)-1)
+	right := fullRight
+	if text.Width(right, 4) > rightLimit-20 {
+		right = compactRight
+	}
+	right = fitLabel(right, max(0, rightLimit-1))
+	rightX := max(1, rightLimit-text.Width(right, 4))
+
 	focus := strings.ToUpper(a.focus)
 	switch a.focus {
 	case "editor":
@@ -518,7 +544,6 @@ func (a *App) drawStatus(width, y int) {
 		iconW := text.Width(branchIcon, 4)
 		a.put(leftX, y, min(iconW, leftAvail), branchIcon, style.Foreground(a.colors.folder))
 	}
-	a.put(rightX, y, width-rightX-1, right, style)
 	if a.git.Root != "" && leftAvail > 6 {
 		branchWidth := min(text.Width(branchPrefix+branch, 4), leftAvail)
 		a.registerButton(button{rect: rect{leftX, y, branchWidth, 1}, Command: "git.branches", Hint: "Manage Git branches", Disabled: a.gitBusy})
@@ -563,8 +588,70 @@ func (a *App) drawStatus(width, y int) {
 		a.put(badgeX, y, progAvail, progShown, style.Foreground(a.colors.info))
 		badgeX += text.Width(progShown, 4) + 2
 	}
-	if a.zen && !a.comparing() && a.message != "" && time.Now().Before(a.messageUntil) && badgeX < statusRightX-2 {
-		a.put(badgeX, y, statusRightX-2-badgeX, fitLabel(a.message, statusRightX-2-badgeX), style.Foreground(a.accent.GetForeground()))
+
+	// When the dedicated bottom hint bar is hidden, active notifications get
+	// priority in the status bar middle area, compacting or yielding right-side
+	// cursor/encoding info temporarily if needed so messages remain readable.
+	activeMsg := !a.showHintBar() && a.message != "" && time.Now().Before(a.messageUntil)
+	if activeMsg {
+		needEnd := badgeX + text.Width(a.message, 4) + 2
+		if needEnd > rightX {
+			cRight := fitLabel(compactRight, max(0, rightLimit-1))
+			cX := max(1, rightLimit-text.Width(cRight, 4))
+			if cX > rightX {
+				right = cRight
+				rightX = cX
+			}
+			if needEnd > rightX {
+				right = ""
+				rightX = rightLimit
+			}
+		}
+	}
+
+	if right != "" && rightX >= badgeX && rightX < rightLimit {
+		a.put(rightX, y, rightLimit-rightX, right, style)
+	}
+
+	if hintBtnW > 0 && hintBtnX > badgeX {
+		hintBtnStyle := style.Foreground(a.colors.muted)
+		hovered := a.hoverCommand == "view.hintBar"
+		if a.cfg.ShowHintBar {
+			hintBtnStyle = style.Foreground(a.accent.GetForeground()).Bold(true)
+			if hovered {
+				if a.usesTerminalPalette() {
+					hintBtnStyle = hintBtnStyle.Reverse(true)
+				} else {
+					hintBtnStyle = hintBtnStyle.Background(a.colors.hover)
+				}
+			}
+		} else if hovered {
+			if a.usesTerminalPalette() {
+				hintBtnStyle = style.Foreground(a.base.GetForeground()).Bold(true)
+			} else {
+				hintBtnStyle = style.Background(a.colors.hover).Foreground(a.base.GetForeground())
+			}
+		}
+		hintBtnHint := "Show bottom hint bar"
+		if a.cfg.ShowHintBar {
+			hintBtnHint = "Hide bottom hint bar"
+		}
+		a.put(hintBtnX, y, hintBtnW, hintBtnLabel, hintBtnStyle)
+		a.registerButton(button{rect: rect{hintBtnX, y, hintBtnW, 1}, Command: "view.hintBar", Hint: hintBtnHint})
+	}
+
+	if !a.showHintBar() {
+		avail := rightLimit - badgeX
+		if right != "" {
+			avail = rightX - 2 - badgeX
+		}
+		if avail > 0 {
+			if activeMsg {
+				a.put(badgeX, y, avail, fitLabel(a.message, avail), style.Foreground(a.accent.GetForeground()))
+			} else if a.hoverHint != "" {
+				a.put(badgeX, y, avail, fitLabel(a.hoverHint, avail), style.Foreground(a.colors.muted))
+			}
+		}
 	}
 }
 

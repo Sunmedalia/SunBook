@@ -65,10 +65,19 @@ func TestExplorerClickOpensReadOnlyPreviewAndReclickUnlocksEditing(t *testing.T)
 	if !strings.Contains(breadcrumbLine, "Read-Only") {
 		t.Fatalf("breadcrumb bar missing Read-Only badge: %q", breadcrumbLine)
 	}
+	defaultHintLine := screenRowText(a, h-2)
+	if strings.Contains(defaultHintLine, "Read-only preview") {
+		t.Fatalf("hint bar should be hidden by default, got %q on row h-2", defaultHintLine)
+	}
+	a.execute("view.hintBar")
+	a.draw()
 	hintLine := screenRowText(a, h-2)
 	if !strings.Contains(hintLine, "Read-only preview") {
-		t.Fatalf("hint bar missing Read-only preview hint: %q", hintLine)
+		t.Fatalf("hint bar missing Read-only preview hint when toggled on: %q", hintLine)
 	}
+	a.execute("view.hintBar")
+	a.message = ""
+	a.draw()
 
 	a.highlight[first] = highlights{Version: first.Buffer.Version}
 	a.diagnostics[lsp.URI(first.Path)] = lsp.Diagnostics{}

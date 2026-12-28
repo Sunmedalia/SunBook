@@ -84,6 +84,7 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 	copySheetChanged := prev.EffectiveCopyModeNativeSheet() != next.EffectiveCopyModeNativeSheet()
 	inlayChanged := prev.InlayHintsEnabled() != next.InlayHintsEnabled()
 	compactChanged := prev.CompactUI != next.CompactUI
+	hintBarChanged := prev.ShowHintBar != next.ShowHintBar
 	scrollbackChanged := prev.TerminalScrollback != next.TerminalScrollback
 	trustedChanged := !slices.Equal(prev.TrustedFolders, next.TrustedFolders)
 	toolsChanged := !slices.Equal(prev.ExtraPaths, next.ExtraPaths) ||
@@ -109,7 +110,7 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 
 	changedServers := diffConfigServers(prev.Servers, next.Servers)
 	anyChanged := themeChanged || fontChanged || iconsChanged || wrapChanged || indentChanged ||
-		keysChanged || mouseChanged || copySheetChanged || inlayChanged || compactChanged || scrollbackChanged ||
+		keysChanged || mouseChanged || copySheetChanged || inlayChanged || compactChanged || hintBarChanged || scrollbackChanged ||
 		trustedChanged || toolsChanged || otherChanged || len(changedServers) > 0
 
 	if !anyChanged {
@@ -161,7 +162,7 @@ func (a *App) applyReloadedConfig(next config.Config, notifyUser, applyMouse boo
 			a.refreshAllInlayHints()
 		}
 	}
-	if compactChanged {
+	if compactChanged || hintBarChanged {
 		a.hoverCommand, a.hoverHint = "", ""
 		a.pressedCommand = ""
 	}

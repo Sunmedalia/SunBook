@@ -79,6 +79,17 @@ func (a *App) putCell(x, y, width int, s string, style tcell.Style) {
 func (a *App) fill(r rect, style tcell.Style) {
 	a.screen.FillArea(r.X, r.Y, r.W, r.H, ' ', a.workbenchStyle(style))
 }
+func (a *App) showHintBar() bool {
+	return !(a.zen && !a.comparing()) && a.cfg.ShowHintBar
+}
+
+func (a *App) bottomChromeHeight() int {
+	if a.showHintBar() {
+		return 2
+	}
+	return 1
+}
+
 func (a *App) layout() {
 	w, h := a.screen.Size()
 	zenEditor := a.zen && !a.comparing()
@@ -87,11 +98,10 @@ func (a *App) layout() {
 		rail = 5
 	}
 	topChrome := 1
-	bottomChrome := 2
 	if zenEditor {
 		topChrome = 0
-		bottomChrome = 1
 	}
+	bottomChrome := a.bottomChromeHeight()
 	a.activityRect = rect{0, topChrome, rail, max(0, h-topChrome-bottomChrome)}
 	side := 0
 	if a.sidebar && w >= 60 {
@@ -207,7 +217,7 @@ func (a *App) draw() {
 	a.drawPaneDividers()
 	a.drawCopyModeBoundary()
 	a.drawTabDrop()
-	if !zenEditor {
+	if a.showHintBar() {
 		hint := "F1 Commands   Ctrl+P Files   Ctrl+S Save   Ctrl+Q Quit"
 		if a.focus == "editor" && !a.comparing() && a.editorFind != nil && a.editorFind.FocusedField != findFieldNone {
 			if a.editorFind.ReplaceMode {
@@ -1920,10 +1930,7 @@ func (a *App) drawCompletion() {
 		x = max(0, w-width)
 	}
 	y := cursorY + 1
-	maxBottom := h - 1
-	if !a.zen {
-		maxBottom = h - 2
-	}
+	maxBottom := h - a.bottomChromeHeight()
 	if y+boxH > maxBottom {
 		above := cursorY - boxH
 		if above >= 1 {

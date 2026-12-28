@@ -1540,10 +1540,7 @@ func (a *App) drawSnippetChoicePopup() {
 		x = max(0, w-width)
 	}
 	y := cursorY + 1
-	maxBottom := h - 1
-	if !a.zen {
-		maxBottom = h - 2
-	}
+	maxBottom := h - a.bottomChromeHeight()
 	if y+boxH > maxBottom {
 		above := cursorY - boxH
 		if above >= 1 {

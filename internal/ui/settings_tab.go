@@ -957,6 +957,28 @@ func (a *App) buildSettingsEntries() []settingsEntry {
 			},
 		},
 		{
+			ID:           "showHintBar",
+			Category:     settingsCatAppearance,
+			Label:        "Bottom Hint Bar",
+			Search:       "hint bar footer shortcuts status viewport space showHintBar",
+			ConfigKey:    "showHintBar",
+			Description:  "Show the dedicated bottom shortcut hint bar above the status bar; when off, notifications and hover hints appear inline in the status bar to give editors one extra row.",
+			CommandID:    "view.hintBar",
+			Kind:         settingToggle,
+			Detail:       a.hintBarLabel(),
+			DefaultLabel: "Off",
+			Modified:     a.cfg.ShowHintBar != def.ShowHintBar,
+			BoolValue:    a.cfg.ShowHintBar,
+			TrueLabel:    "On",
+			FalseLabel:   "Off",
+			OnToggle:     a.toggleHintBar,
+			OnReset: func() {
+				if a.cfg.ShowHintBar != def.ShowHintBar {
+					a.toggleHintBar()
+				}
+			},
+		},
+		{
 			ID:           "tabSize",
 			Category:     settingsCatEditor,
 			Label:        "Tab Size",

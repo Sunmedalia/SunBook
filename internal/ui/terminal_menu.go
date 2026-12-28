@@ -26,7 +26,7 @@ func (a *App) drawTerminalMenu() {
 	}
 	w, h := a.screen.Size()
 	y := anchor.Y + anchor.H
-	rows := min(8, len(a.terminals), h-2-y-2)
+	rows := min(8, len(a.terminals), h-a.bottomChromeHeight()-y-2)
 	if !a.panelVisible || a.panel != "Terminal" || anchor.W == 0 || rows < 1 {
 		a.terminalMenu = nil
 		return

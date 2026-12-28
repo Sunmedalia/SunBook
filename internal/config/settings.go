@@ -217,6 +217,12 @@ func SaveCompactUI(path string, enabled bool) error {
 	return saveSettings(path, map[string]any{"compactUI": enabled})
 }
 
+// SaveShowHintBar records whether the dedicated bottom hint bar row above
+// the status bar is shown.
+func SaveShowHintBar(path string, enabled bool) error {
+	return saveSettings(path, map[string]any{"showHintBar": enabled})
+}
+
 func SaveTrustedFolders(path string, folders []string) error {
 	if folders == nil {
 		folders = []string{}

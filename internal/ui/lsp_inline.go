@@ -343,11 +343,10 @@ func (a *App) drawHoverFloat() {
 	boxH := contentH + 2
 
 	topBound := 1
-	bottomBound := sh - 2
 	if a.zen {
 		topBound = 0
-		bottomBound = sh - 1
 	}
+	bottomBound := sh - a.bottomChromeHeight()
 	spaceAbove := max(0, cy-topBound)
 	spaceBelow := max(0, bottomBound-(cy+1))
 	preferBelow := a.sigFloat != nil
@@ -662,11 +661,10 @@ func (a *App) drawSignatureFloat() {
 	barW := min(maxBarW, 2+prefixW+labelW+1)
 	x := max(1, min(cx, w-barW-1))
 	topBound := 1
-	maxY := sh - 3
 	if a.zen {
 		topBound = 0
-		maxY = sh - 2
 	}
+	maxY := sh - a.bottomChromeHeight() - 1
 	y := cy - 1
 	if y < topBound {
 		y = min(maxY, cy+1)

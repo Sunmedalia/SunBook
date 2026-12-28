@@ -696,8 +696,9 @@ func (a *App) drawTabDrop() {
 		if gx+cw >= w {
 			gx = max(0, d.CursorX-cw-1)
 		}
-		if gy >= h-2 {
-			gy = max(1, h-3)
+		bottom := h - a.bottomChromeHeight()
+		if gy >= bottom {
+			gy = max(1, bottom-1)
 		}
 		if gx >= 0 && gy >= 0 && gx+cw <= w && gy < h {
 			chipStyle := a.chrome.Background(a.colors.raised).Foreground(a.accent.GetForeground()).Bold(true)

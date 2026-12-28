@@ -215,6 +215,11 @@ By default **Settings → Compact UI** (`"compactUI": true` in `config.json`, or
 Save, Split, Terminal, Find, Help) and panel header controls (Problems, Terminal,
 Right/Bottom dock) icon-only and abbreviates long terminal session titles (hover
 to see the full title). Turn **Compact UI** off to display full text labels.
+The dedicated bottom shortcut hint row is hidden by default (`"showHintBar": false`)
+to give editors and sidebars an extra row of viewing space — notifications and
+hover hints appear inline in the status bar, and clicking **Hints** on the
+bottom-right status bar (or running **View: Toggle Hint Bar**) toggles and
+saves it.
 Click **Terminal +** to create an independent shell (or use **Terminal: New
 Terminal in Current File Folder** from F1). Click the session switcher to open
 a dropdown displaying live titles, detected AI agents, working folders, and

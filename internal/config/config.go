@@ -228,6 +228,7 @@ type Config struct {
 	MouseCapture              bool                            `json:"mouseCapture"`
 	CopyModeNativeSheet       string                          `json:"copyModeNativeSheet,omitempty"`
 	CompactUI                 bool                            `json:"compactUI"`
+	ShowHintBar               bool                            `json:"showHintBar,omitempty"`
 	CompletionAutoTrigger     *bool                           `json:"completionAutoTrigger,omitempty"`
 	CompletionLocalFallback   *bool                           `json:"completionLocalFallback,omitempty"`
 	InlayHints                *bool                           `json:"inlayHints,omitempty"`

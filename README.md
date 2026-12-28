@@ -251,6 +251,7 @@ sunbook --doctor                                # 检查工具链、LSP 与终�
   "fileIcons": "auto",
   "fontDisplay": "default",
   "compactUI": true,
+  "showHintBar": false,
   "autoPairs": true,
   "overviewRuler": true,
   "stickyScroll": true,

@@ -4,6 +4,7 @@
   "fileIcons": "auto",
   "fontDisplay": "default",
   "compactUI": true,
+  "showHintBar": false,
   "insertSpaces": true,
   "mouseCapture": true,
   "terminalScrollback": 10000,

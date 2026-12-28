@@ -12,7 +12,7 @@ func settingsGlobalCommandAllowed(id string) bool {
 	switch id {
 	case "app.commands", "app.quit", "app.help", "app.settings", "app.openConfig", "app.doctor", "app.checkUpdate",
 		"file.open", "file.quickOpen", "file.folder", "file.close",
-		"view.sidebar", "view.explorer", "view.terminal", "view.problems", "view.zen",
+		"view.sidebar", "view.explorer", "view.terminal", "view.problems", "view.zen", "view.hintBar",
 		"view.nextTab", "view.previousTab", "view.mouseCapture", "view.copyMode", "view.copySheet",
 		"view.split", "view.splitRight", "view.splitDown", "view.closePane", "view.other",
 		"view.focusLeft", "view.focusRight", "view.focusUp", "view.focusDown", "view.paneMaximize",

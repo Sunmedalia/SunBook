@@ -73,6 +73,37 @@ func (a *App) toggleCompactUI() {
 	a.refreshSettingsTab()
 }
 
+func (a *App) hintBarLabel() string {
+	if a.cfg.ShowHintBar {
+		return "On · dedicated bottom bar"
+	}
+	return "Off · merged into status bar"
+}
+
+func (a *App) toggleHintBar() {
+	a.cfg.ShowHintBar = !a.cfg.ShowHintBar
+	a.hoverCommand, a.hoverHint = "", ""
+	a.pressedCommand = ""
+	a.invalidate()
+	state := "on"
+	if !a.cfg.ShowHintBar {
+		state = "off"
+	}
+	if a.cfg.FilePath != "" {
+		if err := config.SaveShowHintBar(a.cfg.FilePath, a.cfg.ShowHintBar); err != nil {
+			a.notify("Hint Bar " + state + " (could not save: " + err.Error() + ")")
+			a.refreshSettingsTab()
+			return
+		}
+	}
+	if a.cfg.ShowHintBar {
+		a.message = ""
+	} else {
+		a.notify("Hint Bar: off")
+	}
+	a.refreshSettingsTab()
+}
+
 func (a *App) toggleWordWrap() {
 	if a.cfg.WordWrap == "on" {
 		a.cfg.WordWrap = "off"
